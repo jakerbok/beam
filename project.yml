@@ -5,7 +5,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.2.0"
+    MARKETING_VERSION: "0.3.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1"
 targets:
@@ -35,7 +35,9 @@ targets:
   BeamBroadcast:
     type: app-extension
     platform: iOS
-    sources: [Broadcast]
+    sources:
+      - Broadcast
+      - App/Cast      # shared Cast protocol code
     info:
       path: Broadcast/Info.plist
       properties:
@@ -46,6 +48,10 @@ targets:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
           RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+        NSLocalNetworkUsageDescription: Beam streams your screen to a Chromecast on your Wi-Fi network.
+        NSBonjourServices:
+          - _googlecast._tcp
+          - _CC1AD845._googlecast._tcp
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.beamcast.app.Broadcast

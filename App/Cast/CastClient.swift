@@ -12,6 +12,8 @@ struct CastMedia {
     let url: URL
     let title: String
     let contentType: String
+    var streamType = "BUFFERED"          // "LIVE" for the screen stream
+    var hlsSegmentFormat: String? = nil  // "fmp4" for our HLS segments
 }
 
 /// Minimal Cast v2 sender: TLS socket on port 8009, launches Google's
@@ -33,6 +35,9 @@ final class CastClient: ObservableObject {
     private var sessionId: String?
     private var mediaSessionId: Int?
     private var pendingMedia: CastMedia?
+
+    /// Extra log sink (used by the broadcast extension, which has no UI).
+    var onLog: ((String) -> Void)?
 
     // MARK: - Public
 
@@ -142,18 +147,20 @@ final class CastClient: ObservableObject {
     }
 
     private func load(_ media: CastMedia, to transportId: String) {
-        send(CastNamespace.media, to: transportId, [
-            "type": "LOAD",
-            "autoplay": true,
-            "currentTime": 0,
-            "media": [
-                "contentId": media.url.absoluteString,
-                "contentUrl": media.url.absoluteString,
-                "streamType": "BUFFERED",
-                "contentType": media.contentType,
-                "metadata": ["metadataType": 0, "title": media.title] as [String: Any],
-            ] as [String: Any],
-        ])
+        var info: [String: Any] = [
+            "contentId": media.url.absoluteString,
+            "contentUrl": media.url.absoluteString,
+            "streamType": media.streamType,
+            "contentType": media.contentType,
+            "metadata": ["metadataType": 0, "title": media.title] as [String: Any],
+        ]
+        if let format = media.hlsSegmentFormat {
+            info["hlsSegmentFormat"] = format
+            info["hlsVideoSegmentFormat"] = format
+        }
+        var payload: [String: Any] = ["type": "LOAD", "autoplay": true, "media": info]
+        if media.streamType != "LIVE" { payload["currentTime"] = 0 }
+        send(CastNamespace.media, to: transportId, payload)
     }
 
     // MARK: - Receiving
@@ -206,7 +213,11 @@ final class CastClient: ObservableObject {
                 status = "Player closed on TV"
             }
         default:
-            append("← \(type)")   // e.g. LOAD_FAILED, LAUNCH_ERROR, INVALID_REQUEST
+            // e.g. LOAD_FAILED, LAUNCH_ERROR, INVALID_REQUEST: include details if any
+            var line = "← \(type)"
+            if let reason = json["reason"] as? String { line += " (\(reason))" }
+            if let detailed = json["detailedErrorCode"] { line += " [\(detailed)]" }
+            append(line)
         }
     }
 
@@ -234,6 +245,7 @@ final class CastClient: ObservableObject {
             playerState = state
             var line = "← \(state)"
             if let reason = status["idleReason"] as? String { line += " (\(reason))" }
+            if let error = status["extendedStatus"] { line += " \(error)" }
             append(line)
         }
     }
@@ -241,6 +253,7 @@ final class CastClient: ObservableObject {
     private func append(_ line: String) {
         let time = Date().formatted(date: .omitted, time: .standard)
         log.append("\(time)  \(line)")
+        onLog?(line)
         if log.count > 200 { log.removeFirst(log.count - 200) }
     }
 }

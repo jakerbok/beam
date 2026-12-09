@@ -66,13 +66,17 @@ struct ContentView: View {
                     }
                 }
 
-                Section("Screen mirroring (not streaming yet)") {
+                Section {
                     HStack {
                         BroadcastPicker().frame(width: 60, height: 60)
-                        Text("Starts screen capture. Frames aren't sent to the TV yet.")
+                        Text("Mirrors your screen to the first Chromecast found. Video only for now, about 3–6 s delay.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                } header: {
+                    Text("Screen mirroring")
+                } footer: {
+                    Text("Troubleshooting: while mirroring, open http://localhost:8080/log in Safari.")
                 }
 
                 Section("Log") {
