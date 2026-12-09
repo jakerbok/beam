@@ -22,7 +22,7 @@ final class FrameProcessor {
         if let transfer {
             VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Letterbox)
         }
-        VTPixelRotationSessionCreate(allocator: nil, pixelRotationSessionOut: &rotation)
+        VTPixelRotationSessionCreate(nil, &rotation)
     }
 
     func process(_ source: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
@@ -39,7 +39,7 @@ final class FrameProcessor {
                 VTSessionSetProperty(rotation, key: kVTPixelRotationPropertyKey_Rotation, value: value)
                 currentRotation = wanted
             }
-            guard VTPixelRotationSessionRotateImage(rotation, from: sideways, to: output) == noErr else { return nil }
+            guard VTPixelRotationSessionRotateImage(rotation, sideways, output) == noErr else { return nil }
             return output
         default:
             guard VTPixelTransferSessionTransferImage(transfer, from: source, to: output) == noErr else { return nil }
