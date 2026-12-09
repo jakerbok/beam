@@ -1,23 +1,99 @@
 import SwiftUI
 
+private let testVideo = CastMedia(
+    url: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")!,
+    title: "Big Buck Bunny (test)",
+    contentType: "video/mp4"
+)
+
 struct ContentView: View {
+    @StateObject private var discovery = CastDiscovery()
+    @StateObject private var cast = CastClient()
+    @State private var selected: CastDevice?
+
     private let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
     private let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
 
     var body: some View {
-        VStack(spacing: 24) {
-            Text("Beam").font(.largeTitle.bold())
-            Text("Tap the button to start screen broadcast")
-                .foregroundStyle(.secondary)
-            BroadcastPicker()
-                .frame(width: 80, height: 80)
-            Text("Extension: \(BroadcastPicker.extensionBundleID ?? "not found")")
-                .font(.footnote.monospaced())
-                .foregroundStyle(.secondary)
-            Text("v\(version) (build \(build))")
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
+        NavigationStack {
+            List {
+                Section("Chromecasts") {
+                    if discovery.devices.isEmpty {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text(discovery.state).foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(discovery.devices) { device in
+                        Button { selected = device } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(device.name)
+                                    if let model = device.model {
+                                        Text(model).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if selected?.id == device.id {
+                                    Image(systemName: "checkmark").foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                }
+
+                Section("Test cast") {
+                    Button {
+                        if let selected { cast.cast(testVideo, to: selected) }
+                    } label: {
+                        Label("Cast test video", systemImage: "play.tv")
+                    }
+                    .disabled(selected == nil)
+
+                    HStack(spacing: 32) {
+                        Button { cast.play() } label: { Image(systemName: "play.fill") }
+                        Button { cast.pause() } label: { Image(systemName: "pause.fill") }
+                        Button { cast.stop() } label: { Image(systemName: "stop.fill") }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.title2)
+                    .frame(maxWidth: .infinity)
+
+                    LabeledContent("Status", value: cast.status)
+                    if let state = cast.playerState {
+                        LabeledContent("Player", value: state)
+                    }
+                }
+
+                Section("Screen mirroring (not streaming yet)") {
+                    HStack {
+                        BroadcastPicker().frame(width: 60, height: 60)
+                        Text("Starts screen capture. Frames aren't sent to the TV yet.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Log") {
+                    if cast.log.isEmpty {
+                        Text("Nothing yet").foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(cast.log.enumerated().reversed()), id: \.offset) { _, line in
+                        Text(line).font(.caption.monospaced())
+                    }
+                }
+            }
+            .navigationTitle("Beam")
+            .toolbar {
+                ToolbarItem(placement: .bottomBar) {
+                    Text("v\(version) (build \(build))").font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
-        .padding()
+        .onAppear { discovery.start() }
+        .onChange(of: discovery.devices) { devices in
+            if selected == nil { selected = devices.first }
+        }
     }
 }
