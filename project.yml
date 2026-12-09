@@ -5,7 +5,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.0"
+    MARKETING_VERSION: "0.5.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1"
 targets:
@@ -23,6 +23,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         UIRequiresFullScreen: true
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true   # app ↔ broadcast extension on 127.0.0.1:8080
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         # Needed later for Chromecast discovery (Bonjour on the local network)
         NSLocalNetworkUsageDescription: Beam looks for Chromecast devices on your Wi-Fi network.

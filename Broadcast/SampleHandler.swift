@@ -8,13 +8,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let store = SegmentStore()
     private let server = HTTPServer()
     private let discovery = CastDiscovery()
-    private let cast = CastClient()
+    private var cast: CastClient?
     private lazy var writer = HLSWriter(store: store) { [weak self] in self?.log($0) }
 
     private let logLock = NSLock()
     private var logLines: [String] = []
     private var phoneIP = ""
     private var castStarted = false
+    private var segmentsProduced = 0
+    /// Chromecast chosen in the Beam app (its Bonjour service name). The app sends it
+    /// over our local HTTP server; it's remembered for broadcasts started from Control Center.
+    private var targetID = UserDefaults.standard.string(forKey: "targetDeviceID")
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         log("Broadcast started")
@@ -24,16 +28,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
         phoneIP = ip
         log("Phone IP: \(ip)")
 
-        server.handler = { [weak self] path in self?.route(path) ?? .notFound }
+        server.handler = { [weak self] path, query in self?.route(path, query) ?? .notFound }
         do {
             try server.start(port: port)
         } catch {
             return stop(with: "Beam: couldn't start the stream server (\(error.localizedDescription)).")
         }
 
-        cast.onLog = { [weak self] line in self?.log("Cast: \(line)") }
         store.onSegment = { [weak self] produced in
-            DispatchQueue.main.async { self?.castWhenReady(segmentsProduced: produced) }
+            DispatchQueue.main.async {
+                self?.segmentsProduced = produced
+                self?.castWhenReady()
+            }
         }
         DispatchQueue.main.async { self.discovery.start() }
     }
@@ -49,23 +55,43 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         log("Broadcast finished")
-        DispatchQueue.main.async { self.cast.stop() }
+        DispatchQueue.main.async { self.cast?.stop() }
         writer.stop()
         server.stop()
     }
 
     // MARK: - Casting
 
+    /// Called on main when the app picks a (possibly different) Chromecast.
+    private func setTarget(_ id: String) {
+        guard id != targetID else { return }
+        targetID = id
+        UserDefaults.standard.set(id, forKey: "targetDeviceID")
+        log("Target set to \(id)")
+        if castStarted {
+            // Switch TVs: stop the old one, start on the new one.
+            cast?.stop()
+            cast = nil
+            castStarted = false
+            castWhenReady()
+        }
+    }
+
     /// Waits until a few segments exist (so the player has something to buffer), then casts.
-    private func castWhenReady(segmentsProduced: Int) {
+    private func castWhenReady() {
         guard !castStarted, segmentsProduced >= 3 else { return }
-        guard let device = discovery.devices.first else {
-            if segmentsProduced == 3 { log("Waiting for a Chromecast…") }
-            if segmentsProduced >= 20 { stop(with: "Beam: no Chromecast found on this Wi-Fi network.") }
+        let device = targetID.flatMap { id in discovery.devices.first { $0.id == id } }
+            ?? (targetID == nil ? discovery.devices.first : nil)
+        guard let device else {
+            if segmentsProduced == 3 { log("Waiting for Chromecast \(targetID ?? "")…") }
+            if segmentsProduced >= 20 { stop(with: "Beam: the selected Chromecast wasn't found on this Wi-Fi network.") }
             return
         }
         castStarted = true
         log("Casting to \(device.name)")
+        let cast = CastClient()
+        cast.onLog = { [weak self] line in self?.log("Cast: \(line)") }
+        self.cast = cast
         let media = CastMedia(
             url: URL(string: "http://\(phoneIP):\(port)/live.m3u8")!,
             title: "iPhone screen",
@@ -78,8 +104,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - HTTP routes
 
-    private func route(_ path: String) -> HTTPServer.Response {
+    private func route(_ path: String, _ query: [String: String]) -> HTTPServer.Response {
         switch path {
+        case "/status":
+            // Polled by the Beam app to know mirroring is running and which TV is used.
+            let json = (try? JSONSerialization.data(withJSONObject: ["target": currentTarget()])) ?? Data()
+            return .init(contentType: "application/json", body: json)
+        case "/target":
+            guard let id = query["id"], !id.isEmpty else { return .notFound }
+            DispatchQueue.main.async { self.setTarget(id) }
+            return .init(body: Data("OK".utf8))
         case "/live.m3u8":
             guard let playlist = store.playlist() else { return .notFound }
             return .init(contentType: "application/vnd.apple.mpegurl", body: Data(playlist.utf8))
@@ -101,6 +135,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     // MARK: - Helpers
+
+    private func currentTarget() -> String {
+        DispatchQueue.main.sync { targetID ?? "" }
+    }
 
     private func stop(with message: String) {
         log(message)

@@ -33,7 +33,7 @@ final class FrameProcessor {
             // Scale first (to 1080x1920, still sideways), then rotate into 1920x1080.
             guard let rotation, let sideways = Self.makeBuffer(sidewaysPool),
                   VTPixelTransferSessionTransferImage(transfer, from: source, to: sideways) == noErr else { return nil }
-            let wanted: Rotation = (orientation == .right || orientation == .rightMirrored) ? .clockwise : .counterClockwise
+            let wanted: Rotation = (orientation == .right || orientation == .rightMirrored) ? .counterClockwise : .clockwise
             if wanted != currentRotation {
                 let value = wanted == .clockwise ? kVTRotation_CW90 : kVTRotation_CCW90
                 VTSessionSetProperty(rotation, key: kVTPixelRotationPropertyKey_Rotation, value: value)

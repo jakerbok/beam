@@ -9,7 +9,12 @@ private let testVideo = CastMedia(
 struct ContentView: View {
     @StateObject private var discovery = CastDiscovery()
     @StateObject private var cast = CastClient()
-    @State private var selected: CastDevice?
+    @StateObject private var link = MirrorLink()
+    @AppStorage("selectedDeviceID") private var selectedID = ""
+
+    private var selected: CastDevice? {
+        discovery.devices.first { $0.id == selectedID }
+    }
 
     private let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
     private let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
@@ -17,7 +22,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Chromecasts") {
+                Section {
                     if discovery.devices.isEmpty {
                         HStack(spacing: 12) {
                             ProgressView()
@@ -25,7 +30,7 @@ struct ContentView: View {
                         }
                     }
                     ForEach(discovery.devices) { device in
-                        Button { selected = device } label: {
+                        Button { selectedID = device.id } label: {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(device.name)
@@ -34,13 +39,17 @@ struct ContentView: View {
                                     }
                                 }
                                 Spacer()
-                                if selected?.id == device.id {
+                                if selectedID == device.id {
                                     Image(systemName: "checkmark").foregroundStyle(.tint)
                                 }
                             }
                         }
                         .foregroundStyle(.primary)
                     }
+                } header: {
+                    Text("Chromecasts")
+                } footer: {
+                    Text("Used for both the test video and screen mirroring. Tap another one while mirroring to switch TV.")
                 }
 
                 Section("Test cast") {
@@ -67,9 +76,13 @@ struct ContentView: View {
                 }
 
                 Section {
+                    if link.isMirroring {
+                        Label("Mirroring to \(selected?.name ?? "TV")", systemImage: "dot.radiowaves.left.and.right")
+                            .foregroundStyle(.green)
+                    }
                     HStack {
                         BroadcastPicker().frame(width: 60, height: 60)
-                        Text("Mirrors your screen and sound to the first Chromecast found (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
+                        Text("Mirrors your screen and sound to the selected Chromecast (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -95,9 +108,16 @@ struct ContentView: View {
                 }
             }
         }
-        .onAppear { discovery.start() }
+        .onAppear {
+            discovery.start()
+            link.start()
+            if !selectedID.isEmpty { link.targetID = selectedID }
+        }
         .onChange(of: discovery.devices) { devices in
-            if selected == nil { selected = devices.first }
+            if selectedID.isEmpty, let first = devices.first { selectedID = first.id }
+        }
+        .onChange(of: selectedID) { id in
+            link.targetID = id.isEmpty ? nil : id
         }
     }
 }

@@ -56,7 +56,7 @@ final class CastClient: ObservableObject {
             send(CastNamespace.receiver, to: platformId, ["type": "STOP", "sessionId": sessionId])
         }
         // Give the STOP message a moment to go out before closing the socket.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.disconnect() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.disconnect() }
     }
 
     // MARK: - Connection

@@ -12,7 +12,7 @@ final class HTTPServer {
         static let notFound = Response(status: 404, body: Data("Not found".utf8))
     }
 
-    var handler: (String) -> Response = { _ in .notFound }
+    var handler: (_ path: String, _ query: [String: String]) -> Response = { _, _ in .notFound }
     private let queue = DispatchQueue(label: "beam.http")
     private var listener: NWListener?
 
@@ -39,9 +39,12 @@ final class HTTPServer {
             let parts = requestLine.split(separator: " ")
             let method = parts.first.map(String.init) ?? "GET"
             let target = parts.count > 1 ? String(parts[1]) : "/"
-            let path = target.components(separatedBy: "?").first ?? target
+            let components = URLComponents(string: "http://localhost" + target)
+            let path = components?.path ?? target
+            var query: [String: String] = [:]
+            for item in components?.queryItems ?? [] { query[item.name] = item.value ?? "" }
 
-            let response = method == "OPTIONS" ? Response(status: 204) : self.handler(path)
+            let response = method == "OPTIONS" ? Response(status: 204) : self.handler(path, query)
             var head = "HTTP/1.1 \(response.status) \(Self.reason(response.status))\r\n"
             head += "Content-Type: \(response.contentType)\r\n"
             head += "Content-Length: \(response.body.count)\r\n"
