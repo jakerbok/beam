@@ -41,7 +41,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         switch sampleBufferType {
         case .video: writer.appendVideo(sampleBuffer)
-        case .audioApp, .audioMic: break   // audio comes in the next version
+        case .audioApp: writer.appendAudio(sampleBuffer)
+        case .audioMic: break
         @unknown default: break
         }
     }

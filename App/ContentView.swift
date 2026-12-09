@@ -69,7 +69,7 @@ struct ContentView: View {
                 Section {
                     HStack {
                         BroadcastPicker().frame(width: 60, height: 60)
-                        Text("Mirrors your screen to the first Chromecast found. Video only for now, about 3–6 s delay.")
+                        Text("Mirrors your screen and sound to the first Chromecast found (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
