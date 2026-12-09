@@ -1,0 +1,50 @@
+name: Beam
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  Beam:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - target: BeamBroadcast   # embedded into Beam.app/PlugIns
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Beam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Needed later for Chromecast discovery (Bonjour on the local network)
+        NSLocalNetworkUsageDescription: Beam looks for Chromecast devices on your Wi-Fi network.
+        NSBonjourServices:
+          - _googlecast._tcp
+          - _CC1AD845._googlecast._tcp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.beamcast.app
+  BeamBroadcast:
+    type: app-extension
+    platform: iOS
+    sources: [Broadcast]
+    info:
+      path: Broadcast/Info.plist
+      properties:
+        CFBundleDisplayName: Beam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.beamcast.app.Broadcast
