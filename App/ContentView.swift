@@ -1,7 +1,7 @@
 import SwiftUI
 
 private let testVideo = CastMedia(
-    url: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")!,
+    url: URL(string: "https://storage.googleapis.com/cpe-sample-media/content/big_buck_bunny/prog/big_buck_bunny_prog.mp4")!,
     title: "Big Buck Bunny (test)",
     contentType: "video/mp4"
 )
