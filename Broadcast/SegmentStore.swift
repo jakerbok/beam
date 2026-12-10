@@ -13,7 +13,12 @@ final class SegmentStore {
     private var initSegment: Data?
     private var segments: [Segment] = []
     private var nextSequence = 0
-    private let keep = 6
+    /// ~20 s of video. A short window means a player that has fallen a few seconds
+    /// behind (after Wi-Fi hiccups) asks for segments that are already gone.
+    /// At 4 Mbps this is ~10 MB, well inside the extension's memory limit.
+    private let keep = 20
+    /// Must stay constant for the whole stream (HLS spec). Segments are ~1 s.
+    private let targetDuration = 2
 
     /// Called (on an arbitrary queue) with the total number of segments produced so far.
     var onSegment: ((Int) -> Void)?
@@ -38,14 +43,21 @@ final class SegmentStore {
         locked { segments.first { $0.sequence == sequence }?.data }
     }
 
+    /// Oldest and newest sequence numbers currently held (for logging misses).
+    func range() -> ClosedRange<Int>? {
+        locked {
+            guard let first = segments.first, let last = segments.last else { return nil }
+            return first.sequence...last.sequence
+        }
+    }
+
     func playlist() -> String? {
         locked {
             guard initSegment != nil, let first = segments.first else { return nil }
-            let target = max(1, Int(segments.map(\.duration).max()!.rounded(.up)))
             var lines = [
                 "#EXTM3U",
                 "#EXT-X-VERSION:7",
-                "#EXT-X-TARGETDURATION:\(target)",
+                "#EXT-X-TARGETDURATION:\(targetDuration)",
                 "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)",
                 "#EXT-X-INDEPENDENT-SEGMENTS",
                 "#EXT-X-MAP:URI=\"init.mp4\"",
