@@ -36,6 +36,13 @@ final class CastClient: ObservableObject {
     private var mediaSessionId: Int?
     private var pendingMedia: CastMedia?
 
+    // Live-stream recovery: if the TV stalls, reload so it jumps back to the live edge
+    // instead of falling further and further behind.
+    private var loadedMedia: CastMedia?
+    private var hasPlayed = false        // seen PLAYING since the last LOAD
+    private var stallCheck = 0           // bumped to cancel a pending stall check
+    private let stallTimeout: TimeInterval = 4
+
     /// Extra log sink (used by the broadcast extension, which has no UI).
     var onLog: ((String) -> Void)?
 
@@ -100,6 +107,9 @@ final class CastClient: ObservableObject {
         }
         connection = nil
         buffer.removeAll()
+        loadedMedia = nil
+        hasPlayed = false
+        stallCheck += 1
         transportId = nil
         sessionId = nil
         mediaSessionId = nil
@@ -160,7 +170,37 @@ final class CastClient: ObservableObject {
         }
         var payload: [String: Any] = ["type": "LOAD", "autoplay": true, "media": info]
         if media.streamType != "LIVE" { payload["currentTime"] = 0 }
+        loadedMedia = media
+        hasPlayed = false
+        stallCheck += 1
         send(CastNamespace.media, to: transportId, payload)
+    }
+
+    /// Reloads a live stream so the receiver restarts at the live edge.
+    private func reloadLive(_ reason: String) {
+        guard let transportId, let media = loadedMedia, media.streamType == "LIVE", hasPlayed else { return }
+        append("\(reason): reloading at live")
+        load(media, to: transportId)
+    }
+
+    private func playerStateChanged(to state: String, idleReason: String?) {
+        stallCheck += 1
+        switch state {
+        case "PLAYING":
+            hasPlayed = true
+        case "BUFFERING":
+            let check = stallCheck
+            DispatchQueue.main.asyncAfter(deadline: .now() + stallTimeout) { [weak self] in
+                guard let self, self.stallCheck == check, self.playerState == "BUFFERING" else { return }
+                self.reloadLive("Buffering for \(Int(self.stallTimeout)) s")
+            }
+        case "IDLE" where idleReason == "ERROR" || idleReason == "FINISHED":   // a live stream never really finishes
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.reloadLive("Player error")
+            }
+        default:
+            break
+        }
     }
 
     // MARK: - Receiving
@@ -247,6 +287,7 @@ final class CastClient: ObservableObject {
             if let reason = status["idleReason"] as? String { line += " (\(reason))" }
             if let error = status["extendedStatus"] { line += " \(error)" }
             append(line)
+            playerStateChanged(to: state, idleReason: status["idleReason"] as? String)
         }
     }
 

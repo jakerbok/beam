@@ -150,7 +150,7 @@ final class HLSWriter: NSObject, AVAssetWriterDelegate {
             AVVideoWidthKey: FrameProcessor.width,
             AVVideoHeightKey: FrameProcessor.height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 6_000_000,
+                AVVideoAverageBitRateKey: 4_000_000,   // gentler on Wi-Fi and older Chromecasts
                 AVVideoExpectedSourceFrameRateKey: 30,
                 AVVideoMaxKeyFrameIntervalDurationKey: 1,
                 AVVideoAllowFrameReorderingKey: false,

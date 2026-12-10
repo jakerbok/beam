@@ -126,9 +126,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return .init(contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
         default:
             if path.hasPrefix("/seg"), path.hasSuffix(".m4s"),
-               let sequence = Int(path.dropFirst(4).dropLast(4)),
-               let data = store.segment(sequence) {
-                return .init(contentType: "video/mp4", body: data)
+               let sequence = Int(path.dropFirst(4).dropLast(4)) {
+                if let data = store.segment(sequence) {
+                    return .init(contentType: "video/mp4", body: data)
+                }
+                // The TV asked for a segment we no longer (or don't yet) have: it is
+                // too far behind or ahead of live. Worth seeing in the log.
+                let held = store.range().map { "\($0.lowerBound)–\($0.upperBound)" } ?? "none"
+                log("Missing segment \(sequence) (have \(held))")
             }
             return .notFound
         }
