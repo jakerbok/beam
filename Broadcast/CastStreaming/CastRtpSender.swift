@@ -4,13 +4,25 @@ import Network
 
 /// Cast Streaming transport for one RTP stream: encrypts each encoded frame, splits it
 /// into Cast RTP packets and sends them over UDP; sends RTCP sender reports so the TV
-/// can schedule playout; reads the TV's RTCP feedback (for now: logged, plus key-frame requests).
+/// can schedule playout; reads the TV's RTCP feedback and resends packets it reports lost.
+///
+/// The TV only plays frames in order, so a frame whose packets never arrive stalls it
+/// for good: every sent frame is kept until the TV acknowledges it.
 ///
 /// Wire format from Chromium's Open Screen (no public spec):
-/// cast/streaming/rtp_packetizer.cc, frame_crypto.cc, sender_report_builder.cc, rtcp_common.h.
+/// cast/streaming/rtp_packetizer.cc, frame_crypto.cc, sender_report_builder.cc,
+/// rtcp_common.h, compound_rtcp_parser.cc.
 final class CastRtpSender {
     /// Called (on an arbitrary queue) when the TV asks for a key frame (RTCP PLI).
     var onKeyFrameRequest: (() -> Void)?
+    /// Called (on an arbitrary queue, once) when the TV has made no progress for a while
+    /// and can't be recovered by resending: the session should be restarted.
+    var onStuck: ((String) -> Void)?
+
+    private struct SentFrame {
+        let packets: [Data]
+        var lastSent: [Double]       // host seconds, per packet: throttles resends
+    }
 
     private let keys: MirroringOffer.Keys
     private let timebase: Double
@@ -29,6 +41,15 @@ final class CastRtpSender {
     private var packetCount: UInt32 = 0
     private var octetCount: UInt32 = 0
 
+    // Frames not yet acknowledged by the TV, by frame ID
+    private var history: [UInt32: SentFrame] = [:]
+    private var ackedThrough: UInt32?            // the TV has every frame up to and including this
+    private var lastAckProgress = CastRtpSender.hostNow()
+    private var reportedStuck = false
+    private static let maxHistory = 300          // frames (~10 s at 30 fps, a few MB)
+    private static let resendInterval = 0.04     // don't resend the same packet more often than this
+    private static let stuckAfter = 3.0          // seconds without ACK progress → give up
+
     private var reportTimer: DispatchSourceTimer?
     private var ready = false
 
@@ -40,13 +61,15 @@ final class CastRtpSender {
     private var rtcpReceived = 0
     private var feedbackReceived = 0
     private var lossReports = 0
+    private var packetsResent = 0
+    private var unrecoverable = 0
     private var keyFrameRequests = 0
-    private var lastAckedFrame: UInt8?
     private var everHeardFromTV = false
 
     private static let maxPacketSize = 1400            // well under a Wi-Fi/Ethernet MTU
     private static let headerSize = 12 + 7             // RTP header + Cast header
     private static let maxPayload = maxPacketSize - headerSize
+    private static let allPacketsLost: UInt16 = 0xFFFF
 
     init(host: NWEndpoint.Host, port: UInt16, keys: MirroringOffer.Keys, timebase: Int,
          log: @escaping (String) -> Void) {
@@ -83,6 +106,7 @@ final class CastRtpSender {
         queue.sync {
             reportTimer?.cancel()
             reportTimer = nil
+            history.removeAll()
             connection.cancel()
         }
     }
@@ -104,40 +128,53 @@ final class CastRtpSender {
             return log("RTP: encryption failed")
         }
         let rtpTimestamp = rtpTime(atHostSeconds: frame.pts.seconds)
-        let packets = max(1, (payload.count + Self.maxPayload - 1) / Self.maxPayload)
-        guard packets <= Int(UInt16.max) + 1 else { return log("RTP: frame too large") }
+        let count = max(1, (payload.count + Self.maxPayload - 1) / Self.maxPayload)
+        guard count <= Int(UInt16.max) else { return log("RTP: frame too large") }
+
+        var packets: [Data] = []
+        packets.reserveCapacity(count)
+        for packetId in 0..<count {
+            var packet = Data(capacity: Self.maxPacketSize)
+            // RTP header
+            packet.append(0x80)                                         // version 2
+            packet.append((packetId == count - 1 ? 0x80 : 0) | (keys.payloadType & 0x7F))   // marker on last packet
+            packet.appendBE(sequenceNumber)
+            sequenceNumber &+= 1
+            packet.appendBE(rtpTimestamp)
+            packet.appendBE(keys.ssrc)
+            // Cast header
+            packet.append((frame.isKeyFrame ? 0x80 : 0) | 0x40)        // key frame | has reference frame ID
+            packet.append(UInt8(truncatingIfNeeded: frameId))
+            packet.appendBE(UInt16(packetId))
+            packet.appendBE(UInt16(count - 1))                           // max packet ID
+            packet.append(UInt8(truncatingIfNeeded: referencedId))
+            // Payload
+            let start = packetId * Self.maxPayload
+            let end = min(start + Self.maxPayload, payload.count)
+            packet.append(contentsOf: payload[start..<end])
+            packets.append(packet)
+            packetCount &+= 1
+            octetCount &+= UInt32(end - start)
+        }
 
         connection.batch {
-            for packetId in 0..<packets {
-                var packet = Data(capacity: Self.maxPacketSize)
-                // RTP header
-                packet.append(0x80)                                         // version 2
-                packet.append((packetId == packets - 1 ? 0x80 : 0) | (keys.payloadType & 0x7F))   // marker on last packet
-                packet.appendBE(sequenceNumber)
-                sequenceNumber &+= 1
-                packet.appendBE(rtpTimestamp)
-                packet.appendBE(keys.ssrc)
-                // Cast header
-                packet.append((frame.isKeyFrame ? 0x80 : 0) | 0x40)        // key frame | has reference frame ID
-                packet.append(UInt8(truncatingIfNeeded: frameId))
-                packet.appendBE(UInt16(packetId))
-                packet.appendBE(UInt16(packets - 1))                         // max packet ID
-                packet.append(UInt8(truncatingIfNeeded: referencedId))
-                // Payload
-                let start = packetId * Self.maxPayload
-                let end = min(start + Self.maxPayload, payload.count)
-                packet.append(contentsOf: payload[start..<end])
-
-                connection.send(content: packet, completion: .idempotent)
-                packetCount &+= 1
-                octetCount &+= UInt32(end - start)
-            }
+            for packet in packets { connection.send(content: packet, completion: .idempotent) }
         }
+        let now = Self.hostNow()
+        history[frameId] = SentFrame(packets: packets, lastSent: Array(repeating: now, count: count))
+        trimHistory()
 
         framesSent += 1
         if frame.isKeyFrame { keyFramesSent += 1 }
         bytesSent += payload.count
-        if frameId == 0 { log("RTP: first frame sent (\(frame.isKeyFrame ? "key" : "delta"), \(payload.count / 1024) KB, \(packets) packets)") }
+        if frameId == 0 { log("RTP: first frame sent (\(frame.isKeyFrame ? "key" : "delta"), \(payload.count / 1024) KB, \(count) packets)") }
+    }
+
+    /// Bounds memory if the TV stops acknowledging (it then can't recover anyway; see `checkStuck`).
+    private func trimHistory() {
+        guard history.count > Self.maxHistory, let latest = nextFrameId.checkedPrevious else { return }
+        let oldestKept = latest &- UInt32(Self.maxHistory - 1)
+        history = history.filter { $0.key >= oldestKept }
     }
 
     /// AES-128-CTR over the whole frame; the nonce is the IV mask XOR the frame ID (big-endian, bytes 8–11).
@@ -162,8 +199,72 @@ final class CastRtpSender {
         let status = data.withUnsafeBytes { input in
             CCCryptorUpdate(cryptor, input.baseAddress, count, &output, count, &moved)
         }
-        guard status == kCCSuccess, moved == data.count else { return nil }
+        guard status == kCCSuccess, moved == count else { return nil }
         return output
+    }
+
+    // MARK: - Resending
+
+    /// Expands an 8-bit frame ID from the TV to the full ID. Everything the TV talks about is at
+    /// or after its checkpoint, so count forward from there (not back from the newest frame sent,
+    /// which may be hundreds of frames ahead when the TV is stuck).
+    private func expandFrameId(_ low: UInt8) -> (id: UInt32, ahead: UInt32)? {
+        guard let latest = nextFrameId.checkedPrevious else { return nil }
+        let base = ackedThrough ?? 0
+        let ahead = UInt32(low &- UInt8(truncatingIfNeeded: base))
+        let id = base &+ ahead
+        return id <= latest ? (id, ahead) : nil
+    }
+
+    private func handleAck(_ checkpoint: UInt8) {
+        // A checkpoint far "ahead" is really a stale (reordered) one from behind; ignore it.
+        guard let expanded = expandFrameId(checkpoint), expanded.ahead < 128 else { return }
+        let frameId = expanded.id
+        if ackedThrough.map({ frameId > $0 }) ?? true {
+            ackedThrough = frameId
+            lastAckProgress = Self.hostNow()
+            history = history.filter { $0.key > frameId }
+        }
+    }
+
+    /// One loss field: `packetId` (or all packets, 0xFFFF) of a frame, plus a bitmask of the 8 packets after it.
+    private func handleLoss(frame low: UInt8, packetId: UInt16, bitmask: UInt8) {
+        guard let frameId = expandFrameId(low)?.id else { return }
+        guard var frame = history[frameId] else {
+            unrecoverable += 1   // already trimmed from history
+            return
+        }
+        var wanted: [Int]
+        if packetId == Self.allPacketsLost {
+            wanted = Array(frame.packets.indices)
+        } else {
+            wanted = [Int(packetId)]
+            for bit in 0..<8 where bitmask & (1 << bit) != 0 { wanted.append(Int(packetId) + bit + 1) }
+        }
+        let now = Self.hostNow()
+        var resend: [Data] = []
+        for index in wanted where index < frame.packets.count && now - frame.lastSent[index] >= Self.resendInterval {
+            resend.append(frame.packets[index])
+            frame.lastSent[index] = now
+        }
+        guard !resend.isEmpty else { return }
+        history[frameId] = frame
+        packetsResent += resend.count
+        connection.batch {
+            for packet in resend { connection.send(content: packet, completion: .idempotent) }
+        }
+    }
+
+    private func checkStuck() {
+        guard !reportedStuck, let acked = ackedThrough, let latest = nextFrameId.checkedPrevious,
+              latest > acked, Self.hostNow() - lastAckProgress > Self.stuckAfter else { return }
+        reportedStuck = true
+        let missing = acked &+ 1
+        let reason = history[missing] == nil
+            ? "TV stuck waiting for frame \(missing), which is no longer kept"
+            : "TV stuck waiting for frame \(missing) despite resends"
+        log("RTP: \(reason)")
+        onStuck?(reason)
     }
 
     // MARK: - RTCP out
@@ -171,6 +272,7 @@ final class CastRtpSender {
     private func tick() {
         guard ready else { return }
         sendSenderReport()
+        checkStuck()
         let now = Self.hostNow()
         if now - statsStart >= 5 { logStats(over: now - statsStart) }
     }
@@ -207,7 +309,7 @@ final class CastRtpSender {
         }
     }
 
-    /// Walks a compound RTCP packet; counts what the TV sends us.
+    /// Walks a compound RTCP packet from the TV.
     private func handleRtcp(_ bytes: [UInt8]) {
         if !everHeardFromTV {
             everHeardFromTV = true
@@ -223,11 +325,20 @@ final class CastRtpSender {
 
             if type == 206, format == 15, size >= 20,
                bytes[(offset + 12)..<(offset + 16)].elementsEqual("CAST".utf8) {
-                // Cast feedback: ACK of the latest complete frame, plus any lost packets.
+                // Cast feedback: "CAST", checkpoint frame ID, loss field count, target delay (16 bits),
+                // then loss fields of 4 bytes: frame ID, packet ID (16 bits), bitmask.
                 feedbackReceived += 1
-                lastAckedFrame = bytes[offset + 16]
-                if bytes[offset + 17] > 0 { lossReports += 1 }
-                if feedbackReceived == 1 { log("RTP: TV acknowledged frame \(bytes[offset + 16])") }
+                handleAck(bytes[offset + 16])
+                let lossFields = Int(bytes[offset + 17])
+                if lossFields > 0 { lossReports += 1 }
+                var field = offset + 20
+                for _ in 0..<lossFields {
+                    guard field + 4 <= offset + size else { break }
+                    handleLoss(frame: bytes[field],
+                               packetId: UInt16(bytes[field + 1]) << 8 | UInt16(bytes[field + 2]),
+                               bitmask: bytes[field + 3])
+                    field += 4
+                }
             } else if type == 206, format == 1 {
                 // Picture Loss Indication: the TV wants a fresh key frame.
                 keyFrameRequests += 1
@@ -239,9 +350,11 @@ final class CastRtpSender {
 
     private func logStats(over seconds: Double) {
         let kbps = Double(bytesSent) * 8 / seconds / 1000
-        let ack = lastAckedFrame.map { "\($0)" } ?? "none"
-        log(String(format: "RTP: %ld frames (%ld key) at %.0f kbps; TV: %ld RTCP, %ld acks (last %@), %ld loss reports, %ld key-frame requests",
-                   framesSent, keyFramesSent, kbps, rtcpReceived, feedbackReceived, ack, lossReports, keyFrameRequests))
+        let acked = ackedThrough.map { "\($0)" } ?? "none"
+        let sent = nextFrameId.checkedPrevious.map { "\($0)" } ?? "none"
+        log(String(format: "RTP: %ld frames (%ld key) at %.0f kbps, acked %@/%@; TV: %ld acks, %ld loss reports → %ld packets resent, %ld unrecoverable, %ld key-frame requests",
+                   framesSent, keyFramesSent, kbps, acked, sent, feedbackReceived, lossReports,
+                   packetsResent, unrecoverable, keyFrameRequests))
         statsStart = Self.hostNow()
         framesSent = 0
         keyFramesSent = 0
@@ -249,12 +362,19 @@ final class CastRtpSender {
         rtcpReceived = 0
         feedbackReceived = 0
         lossReports = 0
+        packetsResent = 0
+        unrecoverable = 0
         keyFrameRequests = 0
     }
 
     private static func hostNow() -> Double {
         CMClockGetTime(CMClockGetHostTimeClock()).seconds
     }
+}
+
+private extension UInt32 {
+    /// The frame ID before this one, or nil if nothing was sent yet.
+    var checkedPrevious: UInt32? { self == 0 ? nil : self - 1 }
 }
 
 private extension Data {

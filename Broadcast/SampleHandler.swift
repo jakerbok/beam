@@ -40,6 +40,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var startedAt = Date()
     private var readyTimer: Timer?
     private var loggedWaiting = false
+    private var restarts = 0
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         log("Broadcast started")
@@ -71,6 +72,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self?.castWhenReady()
             }
         }
+        streamer.onStuck = { [weak self] reason in self?.restartLowLatency(reason) }
         DispatchQueue.main.async {
             self.discovery.start()
             // Low-latency mode has no segments to wait for; check readiness on a timer.
@@ -118,6 +120,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if mode == .castStreaming { streamer.stop() }
             castWhenReady()
         }
+    }
+
+    /// Called on main when the TV can't recover from lost packets: start a fresh session.
+    private func restartLowLatency(_ reason: String) {
+        guard castStarted, mode == .castStreaming else { return }
+        restarts += 1
+        log("Restarting low-latency session (#\(restarts)): \(reason)")
+        cast?.stop()
+        cast = nil
+        streamer.stop()
+        castStarted = false
+        castWhenReady()
     }
 
     /// Called on main when the app's low-latency setting changes (or on its first push).

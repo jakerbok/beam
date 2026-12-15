@@ -5,10 +5,13 @@ import ReplayKit
 
 /// Low-latency mirroring over Cast Streaming (the protocol behind Chrome's tab casting):
 /// screen frames → upright 1920x1080 → hardware H.264 → encrypted RTP over UDP to the
-/// Chromecast's built-in mirroring receiver. Step 1: video only.
+/// Chromecast's built-in mirroring receiver. Video only for now.
 final class CastStreamer {
     static let bitrate = 4_000_000
     static let targetDelayMs = 400
+
+    /// Called on main when the session can't recover (the TV is stuck): restart it.
+    var onStuck: ((String) -> Void)?
 
     private let log: (String) -> Void
     private let queue = DispatchQueue(label: "beam.cs")
@@ -25,6 +28,19 @@ final class CastStreamer {
     private var lastHostTime = CMTime.invalid
     private let minFrameGap = CMTime(value: 1, timescale: 32)   // cap at ~30 fps
     private let repeatAfter = CMTime(value: 1, timescale: 2)    // static screen: re-send every 500 ms
+
+    // Frame-timing diagnostics (for choppiness), logged every 5 s
+    private var statsStart = CastStreamer.hostNow()
+    private var framesIn = 0            // delivered by ReplayKit
+    private var framesTooFast = 0       // dropped by the ~30 fps cap
+    private var framesFailed = 0        // rotate/scale failed
+    private var framesEncoded = 0
+    private var framesRepeated = 0      // static screen
+    private var lastInHost: Double?
+    private var maxInGap = 0.0          // longest pause between ReplayKit frames
+    private var lastEncodedPTS: Double?
+    private var maxEncodedGap = 0.0     // longest pause between frames we sent
+    private var maxArrivalDelay = 0.0   // how old frames are when ReplayKit hands them to us
 
     init(log: @escaping (String) -> Void) {
         self.log = log
@@ -45,6 +61,9 @@ final class CastStreamer {
             let sender = CastRtpSender(host: host, port: port, keys: keys, timebase: 90_000, log: log)
             sender.onKeyFrameRequest = { [weak self] in
                 self?.queue.async { self?.forceKeyFrame = true }
+            }
+            sender.onStuck = { [weak self] reason in
+                DispatchQueue.main.async { self?.onStuck?(reason) }
             }
             self.sender = sender
             encoder = H264Encoder(
@@ -72,6 +91,8 @@ final class CastStreamer {
             lastFrame = nil
             lastPTS = .invalid
             lastHostTime = .invalid
+            lastInHost = nil
+            lastEncodedPTS = nil
             forceKeyFrame = false
         }
     }
@@ -87,8 +108,20 @@ final class CastStreamer {
         }
         queue.sync {
             guard encoder != nil else { return }   // not streaming yet
-            if lastPTS.isValid, CMTimeCompare(CMTimeSubtract(pts, lastPTS), minFrameGap) < 0 { return }
-            guard let frame = frames.process(pixelBuffer, orientation: orientation) else { return }
+            let now = Self.hostNow()
+            framesIn += 1
+            if let lastInHost { maxInGap = max(maxInGap, now - lastInHost) }
+            lastInHost = now
+            maxArrivalDelay = max(maxArrivalDelay, now - pts.seconds)
+
+            if lastPTS.isValid, CMTimeCompare(CMTimeSubtract(pts, lastPTS), minFrameGap) < 0 {
+                framesTooFast += 1
+                return
+            }
+            guard let frame = frames.process(pixelBuffer, orientation: orientation) else {
+                framesFailed += 1
+                return
+            }
             lastFrame = frame
             encode(frame, at: pts)
         }
@@ -101,15 +134,39 @@ final class CastStreamer {
         if lastPTS.isValid, CMTimeCompare(pts, lastPTS) <= 0 { return }
         encoder.encode(frame, pts: pts, forceKeyFrame: forceKeyFrame)
         forceKeyFrame = false
+        framesEncoded += 1
+        if let lastEncodedPTS { maxEncodedGap = max(maxEncodedGap, pts.seconds - lastEncodedPTS) }
+        lastEncodedPTS = pts.seconds
         lastPTS = pts
         lastHostTime = CMClockGetTime(CMClockGetHostTimeClock())
     }
 
     private func repeatIfIdle() {
+        if Self.hostNow() - statsStart >= 5 { logStats() }
         guard let frame = lastFrame, lastPTS.isValid, lastHostTime.isValid else { return }
         let idle = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), lastHostTime)
         if CMTimeCompare(idle, repeatAfter) >= 0 {
+            framesRepeated += 1
             encode(frame, at: CMTimeAdd(lastPTS, idle))
         }
+    }
+
+    private func logStats() {
+        log(String(format: "Frames: %ld from screen (longest pause %.0f ms, up to %.0f ms old), %ld over 30 fps cap, %ld failed, %ld encoded (%ld repeats, longest gap %.0f ms)",
+                   framesIn, maxInGap * 1000, maxArrivalDelay * 1000, framesTooFast, framesFailed,
+                   framesEncoded, framesRepeated, maxEncodedGap * 1000))
+        statsStart = Self.hostNow()
+        framesIn = 0
+        framesTooFast = 0
+        framesFailed = 0
+        framesEncoded = 0
+        framesRepeated = 0
+        maxInGap = 0
+        maxEncodedGap = 0
+        maxArrivalDelay = 0
+    }
+
+    private static func hostNow() -> Double {
+        CMClockGetTime(CMClockGetHostTimeClock()).seconds
     }
 }
