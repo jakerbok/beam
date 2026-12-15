@@ -8,10 +8,11 @@ import ReplayKit
 /// screen frames → upright 1920x1080 → hardware H.264, and app audio → 48 kHz AAC, sent as
 /// encrypted RTP over one UDP socket to the Chromecast's built-in mirroring receiver.
 final class CastStreamer {
-    /// Ceiling (and what the OFFER announces). The 3rd gen Chromecast decodes far more; the limit
-    /// is the Wi-Fi, so sessions start below it and the controller finds what the link sustains.
-    static let bitrate = 20_000_000   // LIMIT TEST: find where the Wi-Fi gives out, then settle below it
-    static let startBitrate = 6_000_000
+    /// Ceiling (and what the OFFER announces). A limit test reached 20 Mbps (17.8 Mbps sent) with no
+    /// loss, but Wi-Fi varies and above ~10 Mbps 1080p60 barely looks better; 12 keeps headroom.
+    /// Sessions start below it and the controller adapts between `minBitrate` and this.
+    static let bitrate = 12_000_000
+    static let startBitrate = 8_000_000
     static let minBitrate = 1_000_000
     static let audioBitrate = 128_000
     static let targetDelayMs = 400
