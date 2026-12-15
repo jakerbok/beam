@@ -34,7 +34,7 @@ final class H264Encoder {
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)   // no B-frames: decode order = display order
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: 30))
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: 60))
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2))
         setBitrate(bitrate)
         VTCompressionSessionPrepareToEncodeFrames(session)

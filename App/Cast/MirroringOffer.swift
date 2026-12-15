@@ -41,6 +41,7 @@ struct MirroringOffer {
         var fields = video(index: 0, codec: "h264", keys: keys)
         fields["maxBitRate"] = maxBitRate
         fields["targetDelay"] = targetDelayMs
+        fields["maxFrameRate"] = "60"
         return MirroringOffer(name: "H.264", streams: [Stream(name: "H.264", fields: fields)])
     }
 

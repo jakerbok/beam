@@ -26,13 +26,16 @@ final class CastStreamer {
     private var lastFrame: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
     private var lastHostTime = CMTime.invalid
-    private let minFrameGap = CMTime(value: 1, timescale: 32)   // cap at ~30 fps
+    /// Cap at 60 fps. Sending every screen frame keeps a movie's cadence (24 fps on a 60 Hz screen)
+    /// intact; halving to 30 fps made some movie frames last twice as long as others (judder).
+    /// The 13 ms floor leaves room for jitter in ReplayKit's 16.7 ms frame timing.
+    private let minFrameGap = CMTime(value: 1, timescale: 75)
     private let repeatAfter = CMTime(value: 1, timescale: 2)    // static screen: re-send every 500 ms
 
     // Frame-timing diagnostics (for choppiness), logged every 5 s
     private var statsStart = CastStreamer.hostNow()
     private var framesIn = 0            // delivered by ReplayKit
-    private var framesTooFast = 0       // dropped by the ~30 fps cap
+    private var framesTooFast = 0       // dropped by the 60 fps cap
     private var framesFailed = 0        // rotate/scale failed
     private var framesEncoded = 0
     private var framesRepeated = 0      // static screen
@@ -41,6 +44,8 @@ final class CastStreamer {
     private var lastEncodedPTS: Double?
     private var maxEncodedGap = 0.0     // longest pause between frames we sent
     private var maxArrivalDelay = 0.0   // how old frames are when ReplayKit hands them to us
+    private var maxHandling = 0.0       // how long we hold ReplayKit's thread per frame (incl. waiting for `queue`)
+    private var slowHandling = 0        // frames that took over 16 ms
 
     init(log: @escaping (String) -> Void) {
         self.log = log
@@ -106,6 +111,14 @@ final class CastStreamer {
            let parsed = CGImagePropertyOrientation(rawValue: value.uint32Value) {
             orientation = parsed
         }
+        let entered = Self.hostNow()
+        defer {
+            let took = Self.hostNow() - entered
+            queue.async {
+                self.maxHandling = max(self.maxHandling, took)
+                if took > 0.016 { self.slowHandling += 1 }
+            }
+        }
         queue.sync {
             guard encoder != nil else { return }   // not streaming yet
             let now = Self.hostNow()
@@ -152,9 +165,9 @@ final class CastStreamer {
     }
 
     private func logStats() {
-        log(String(format: "Frames: %ld from screen (longest pause %.0f ms, up to %.0f ms old), %ld over 30 fps cap, %ld failed, %ld encoded (%ld repeats, longest gap %.0f ms)",
+        log(String(format: "Frames: %ld from screen (longest pause %.0f ms, up to %.0f ms old), %ld over 60 fps cap, %ld failed, %ld encoded (%ld repeats, longest gap %.0f ms); handling up to %.1f ms, %ld over 16 ms",
                    framesIn, maxInGap * 1000, maxArrivalDelay * 1000, framesTooFast, framesFailed,
-                   framesEncoded, framesRepeated, maxEncodedGap * 1000))
+                   framesEncoded, framesRepeated, maxEncodedGap * 1000, maxHandling * 1000, slowHandling))
         statsStart = Self.hostNow()
         framesIn = 0
         framesTooFast = 0
@@ -164,6 +177,8 @@ final class CastStreamer {
         maxInGap = 0
         maxEncodedGap = 0
         maxArrivalDelay = 0
+        maxHandling = 0
+        slowHandling = 0
     }
 
     private static func hostNow() -> Double {

@@ -21,7 +21,11 @@ final class CastRtpSender {
 
     private struct SentFrame {
         let packets: [Data]
+        let isKeyFrame: Bool
+        let bytes: Int
         var lastSent: [Double]       // host seconds, per packet: throttles resends
+        var resends: [Int]           // per packet, for diagnostics
+        var lastRequested: [Int] = []
     }
 
     private let keys: MirroringOffer.Keys
@@ -46,9 +50,15 @@ final class CastRtpSender {
     private var ackedThrough: UInt32?            // the TV has every frame up to and including this
     private var lastAckProgress = CastRtpSender.hostNow()
     private var reportedStuck = false
+    private var askedKeyFrameWhileStuck = false
+    private var resendBudget = 0                 // bytes we may still resend in this 250 ms window
     private static let maxHistory = 300          // frames (~10 s at 30 fps, a few MB)
     private static let resendInterval = 0.04     // don't resend the same packet more often than this
     private static let stuckAfter = 3.0          // seconds without ACK progress → give up
+    private static let keyFrameAfter = 1.0       // seconds without ACK progress → send a key frame the TV can skip to
+    private static let resendBytesPerTick = 4_000_000 / 8 / 4   // resends capped at ~4 Mbps (tick = 250 ms)
+    private static let allPacketsLost: UInt16 = 0xFFFF
+    private static let lastPacket: UInt16 = 0xFFFE
 
     private var reportTimer: DispatchSourceTimer?
     private var ready = false
@@ -62,6 +72,8 @@ final class CastRtpSender {
     private var feedbackReceived = 0
     private var lossReports = 0
     private var packetsResent = 0
+    private var resendsSkipped = 0               // over the resend budget
+    private var sendErrors = 0
     private var unrecoverable = 0
     private var keyFrameRequests = 0
     private var everHeardFromTV = false
@@ -69,7 +81,6 @@ final class CastRtpSender {
     private static let maxPacketSize = 1400            // well under a Wi-Fi/Ethernet MTU
     private static let headerSize = 12 + 7             // RTP header + Cast header
     private static let maxPayload = maxPacketSize - headerSize
-    private static let allPacketsLost: UInt16 = 0xFFFF
 
     init(host: NWEndpoint.Host, port: UInt16, keys: MirroringOffer.Keys, timebase: Int,
          log: @escaping (String) -> Void) {
@@ -157,17 +168,27 @@ final class CastRtpSender {
             octetCount &+= UInt32(end - start)
         }
 
-        connection.batch {
-            for packet in packets { connection.send(content: packet, completion: .idempotent) }
-        }
+        sendPackets(packets)
         let now = Self.hostNow()
-        history[frameId] = SentFrame(packets: packets, lastSent: Array(repeating: now, count: count))
+        history[frameId] = SentFrame(packets: packets, isKeyFrame: frame.isKeyFrame, bytes: payload.count,
+                                     lastSent: Array(repeating: now, count: count),
+                                     resends: Array(repeating: 0, count: count))
         trimHistory()
 
         framesSent += 1
         if frame.isKeyFrame { keyFramesSent += 1 }
         bytesSent += payload.count
         if frameId == 0 { log("RTP: first frame sent (\(frame.isKeyFrame ? "key" : "delta"), \(payload.count / 1024) KB, \(count) packets)") }
+    }
+
+    private func sendPackets(_ packets: [Data]) {
+        connection.batch {
+            for packet in packets {
+                connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+                    if error != nil { self?.sendErrors += 1 }   // runs on `queue`
+                })
+            }
+        }
     }
 
     /// Bounds memory if the TV stops acknowledging (it then can't recover anyway; see `checkStuck`).
@@ -223,6 +244,7 @@ final class CastRtpSender {
         if ackedThrough.map({ frameId > $0 }) ?? true {
             ackedThrough = frameId
             lastAckProgress = Self.hostNow()
+            askedKeyFrameWhileStuck = false
             history = history.filter { $0.key > frameId }
         }
     }
@@ -237,40 +259,68 @@ final class CastRtpSender {
         var wanted: [Int]
         if packetId == Self.allPacketsLost {
             wanted = Array(frame.packets.indices)
+        } else if packetId == Self.lastPacket {
+            wanted = [frame.packets.count - 1]
         } else {
             wanted = [Int(packetId)]
             for bit in 0..<8 where bitmask & (1 << bit) != 0 { wanted.append(Int(packetId) + bit + 1) }
         }
+        frame.lastRequested = wanted
         let now = Self.hostNow()
         var resend: [Data] = []
         for index in wanted where index < frame.packets.count && now - frame.lastSent[index] >= Self.resendInterval {
+            // Loss fields arrive oldest frame first, so the budget goes to the frame the TV is waiting on.
+            guard resendBudget >= frame.packets[index].count else {
+                resendsSkipped += 1
+                continue
+            }
+            resendBudget -= frame.packets[index].count
             resend.append(frame.packets[index])
             frame.lastSent[index] = now
+            frame.resends[index] += 1
         }
-        guard !resend.isEmpty else { return }
         history[frameId] = frame
+        guard !resend.isEmpty else { return }
         packetsResent += resend.count
-        connection.batch {
-            for packet in resend { connection.send(content: packet, completion: .idempotent) }
-        }
+        sendPackets(resend)
     }
 
     private func checkStuck() {
         guard !reportedStuck, let acked = ackedThrough, let latest = nextFrameId.checkedPrevious,
-              latest > acked, Self.hostNow() - lastAckProgress > Self.stuckAfter else { return }
-        reportedStuck = true
+              latest > acked else { return }
+        let stalled = Self.hostNow() - lastAckProgress
         let missing = acked &+ 1
+
+        if stalled > Self.keyFrameAfter, !askedKeyFrameWhileStuck {
+            // The receiver can skip a missing frame once a later key frame is complete.
+            askedKeyFrameWhileStuck = true
+            log("RTP: TV waiting \(String(format: "%.1f", stalled)) s for frame \(missing); \(describe(missing)); sending a key frame")
+            onKeyFrameRequest?()
+        }
+        guard stalled > Self.stuckAfter else { return }
+        reportedStuck = true
         let reason = history[missing] == nil
             ? "TV stuck waiting for frame \(missing), which is no longer kept"
-            : "TV stuck waiting for frame \(missing) despite resends"
+            : "TV stuck waiting for frame \(missing) despite resends (\(describe(missing)))"
         log("RTP: \(reason)")
         onStuck?(reason)
+    }
+
+    /// Diagnostics: what a frame is, what the TV last asked for, and how often we resent it.
+    private func describe(_ frameId: UInt32) -> String {
+        guard let frame = history[frameId] else { return "not kept" }
+        let asked = frame.lastRequested.prefix(12).map { String($0) }.joined(separator: ",")
+        let resent = frame.lastRequested.prefix(12)
+            .map { $0 < frame.resends.count ? String(frame.resends[$0]) : "n/a" }.joined(separator: ",")
+        return "\(frame.isKeyFrame ? "key" : "delta"), \(frame.bytes / 1024) KB in \(frame.packets.count) packets, " +
+            "TV asks for [\(asked)] (resent [\(resent)] times), send errors so far \(sendErrors)"
     }
 
     // MARK: - RTCP out
 
     private func tick() {
         guard ready else { return }
+        resendBudget = Self.resendBytesPerTick
         sendSenderReport()
         checkStuck()
         let now = Self.hostNow()
@@ -352,9 +402,9 @@ final class CastRtpSender {
         let kbps = Double(bytesSent) * 8 / seconds / 1000
         let acked = ackedThrough.map { "\($0)" } ?? "none"
         let sent = nextFrameId.checkedPrevious.map { "\($0)" } ?? "none"
-        log(String(format: "RTP: %ld frames (%ld key) at %.0f kbps, acked %@/%@; TV: %ld acks, %ld loss reports → %ld packets resent, %ld unrecoverable, %ld key-frame requests",
+        log(String(format: "RTP: %ld frames (%ld key) at %.0f kbps, acked %@/%@; TV: %ld acks, %ld loss reports → %ld packets resent (%ld over budget), %ld unrecoverable, %ld key-frame requests, %ld send errors",
                    framesSent, keyFramesSent, kbps, acked, sent, feedbackReceived, lossReports,
-                   packetsResent, unrecoverable, keyFrameRequests))
+                   packetsResent, resendsSkipped, unrecoverable, keyFrameRequests, sendErrors))
         statsStart = Self.hostNow()
         framesSent = 0
         keyFramesSent = 0
@@ -363,6 +413,7 @@ final class CastRtpSender {
         feedbackReceived = 0
         lossReports = 0
         packetsResent = 0
+        resendsSkipped = 0
         unrecoverable = 0
         keyFrameRequests = 0
     }
