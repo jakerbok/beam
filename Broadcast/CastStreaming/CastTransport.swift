@@ -29,6 +29,7 @@ final class CastTransport {
     // Pacing: up to `burst` packets every 4 ms (~14 Mbps of 1400-byte packets), urgent ones first.
     // Stalls always lost the *tail* of a burst, so keep bursts short.
     private static let burst = 5
+    private static let tickMs = 4
     private var urgentQueue: [Data] = []        // RTCP, audio, resends
     private var urgentHead = 0
     private var normalQueue: [Data] = []        // first transmissions of video frames
@@ -85,13 +86,21 @@ final class CastTransport {
         }
     }
 
+    /// Thread-safe: how long the packets waiting now will take to go out.
+    func backlogMilliseconds() -> Int {
+        queue.sync {
+            let backlog = (urgentQueue.count - urgentHead) + (normalQueue.count - normalHead)
+            return backlog / Self.burst * Self.tickMs
+        }
+    }
+
     private func pace() {
         let backlog = (urgentQueue.count - urgentHead) + (normalQueue.count - normalHead)
         maxBacklog = max(maxBacklog, backlog)
         ticks += 1
         if ticks % 1250 == 0 {   // every 5 s
-            if maxBacklog > Self.burst {
-                log("Pacer: up to \(maxBacklog) packets queued (≈\(maxBacklog / Self.burst * 4) ms)")
+            if maxBacklog / Self.burst * Self.tickMs > 200 {
+                log("Pacer: up to \(maxBacklog) packets queued (≈\(maxBacklog / Self.burst * Self.tickMs) ms)")
             }
             maxBacklog = 0
         }

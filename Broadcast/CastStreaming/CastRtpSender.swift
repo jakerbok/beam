@@ -23,6 +23,7 @@ final class CastRtpSender {
         let packets: [Data]
         let isKeyFrame: Bool
         let bytes: Int
+        let firstSent: Double            // host seconds
         var lastSent: [Double]       // host seconds, per packet: throttles resends
         var resends: [Int]           // per packet, for diagnostics
         var lastRequested: [Int] = []
@@ -71,6 +72,9 @@ final class CastRtpSender {
     private var resendsSkipped = 0               // over the resend budget
     private var unrecoverable = 0
     private var keyFrameRequests = 0
+    // Running totals, for congestion control (see `congestion()`)
+    private var totalPackets = 0
+    private var totalResent = 0
 
     private static let maxPacketSize = 1400            // well under a Wi-Fi/Ethernet MTU
     private static let headerSize = 12 + 7             // RTP header + Cast header
@@ -156,7 +160,8 @@ final class CastRtpSender {
 
         transport.send(packets, urgent: urgent)
         let now = CastTransport.hostNow()
-        history[frameId] = SentFrame(packets: packets, isKeyFrame: isKeyFrame, bytes: payload.count,
+        totalPackets += count
+        history[frameId] = SentFrame(packets: packets, isKeyFrame: isKeyFrame, bytes: payload.count, firstSent: now,
                                      lastSent: Array(repeating: now, count: count),
                                      resends: Array(repeating: 0, count: count))
         trimHistory()
@@ -284,6 +289,7 @@ final class CastRtpSender {
         history[frameId] = frame
         guard !resend.isEmpty else { return }
         packetsResent += resend.count
+        totalResent += resend.count
         transport.send(resend, urgent: true)
     }
 
@@ -316,6 +322,23 @@ final class CastRtpSender {
             .map { $0 < frame.resends.count ? String(frame.resends[$0]) : "n/a" }.joined(separator: ",")
         return "\(frame.isKeyFrame ? "key" : "delta"), \(frame.bytes / 1024) KB in \(frame.packets.count) packets, " +
             "TV asks for [\(asked)] (resent [\(resent)] times), send errors so far \(transport.sendErrors)"
+    }
+
+    // MARK: - Congestion signals
+
+    struct Congestion {
+        let packetsSent: Int          // running total
+        let packetsResent: Int        // running total
+        let oldestUnackedAge: Double  // seconds the TV has been missing the oldest frame it hasn't confirmed
+    }
+
+    /// Thread-safe snapshot for the bitrate controller.
+    func congestion() -> Congestion {
+        queue.sync {
+            let oldest = history.values.map(\.firstSent).min()
+            return Congestion(packetsSent: totalPackets, packetsResent: totalResent,
+                              oldestUnackedAge: oldest.map { CastTransport.hostNow() - $0 } ?? 0)
+        }
     }
 
     // MARK: - RTCP out

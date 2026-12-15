@@ -8,7 +8,8 @@ import ReplayKit
 /// screen frames → upright 1920x1080 → hardware H.264, and app audio → 48 kHz AAC, sent as
 /// encrypted RTP over one UDP socket to the Chromecast's built-in mirroring receiver.
 final class CastStreamer {
-    static let bitrate = 4_000_000
+    static let bitrate = 4_000_000          // ceiling (and what the OFFER announces)
+    static let minBitrate = 1_000_000
     static let audioBitrate = 128_000
     static let targetDelayMs = 400
 
@@ -40,6 +41,17 @@ final class CastStreamer {
     /// The 13 ms floor leaves room for jitter in ReplayKit's 16.7 ms frame timing.
     private let minFrameGap = CMTime(value: 1, timescale: 75)
     private let repeatAfter = CMTime(value: 1, timescale: 2)    // static screen: re-send every 500 ms
+
+    // Bitrate control: back off when the link struggles, creep back up when it's clean
+    private var currentBitrate = CastStreamer.bitrate
+    private var lastAdapt = CastStreamer.hostNow()
+    private var lastDecrease = 0.0
+    private var cleanSince = CastStreamer.hostNow()
+    private var lastCongestion: CastRtpSender.Congestion?
+    private static let lossToBackOff = 0.02        // >2% of video packets resent in a second
+    private static let backlogToBackOff = 150      // ms of packets waiting on the phone
+    private static let waitToBackOff = 0.4         // s the TV has been missing a frame (its whole buffer)
+    private static let cleanToIncrease = 5.0       // s without trouble before stepping up
 
     // Audio timeline: continuous from the first app-audio buffer; gaps are filled with silence
     private var nextAudioPTS = CMTime.invalid
@@ -124,6 +136,10 @@ final class CastStreamer {
                 // wait for audio before it plays anything.
                 nextAudioPTS = CMClockGetTime(CMClockGetHostTimeClock())
             }
+
+            currentBitrate = Self.bitrate
+            lastCongestion = nil
+            cleanSince = Self.hostNow()
 
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
@@ -260,6 +276,7 @@ final class CastStreamer {
     /// plays (the receiver expects a continuous audio track), and log stats every 5 s.
     private func tick() {
         if Self.hostNow() - statsStart >= 5 { logStats() }
+        if Self.hostNow() - lastAdapt >= 1 { adaptBitrate() }
 
         if nextAudioPTS.isValid {
             let now = CMClockGetTime(CMClockGetHostTimeClock())
@@ -276,9 +293,46 @@ final class CastStreamer {
         }
     }
 
+    /// Once a second: cut the bitrate to 70% when the link shows trouble (resends, packets piling
+    /// up on the phone, or the TV waiting on a frame), at most once a second; after 5 clean
+    /// seconds raise it 15%, up to the ceiling.
+    private func adaptBitrate() {
+        let now = Self.hostNow()
+        lastAdapt = now
+        guard let videoSender, let transport, let encoder else { return }
+        let congestion = videoSender.congestion()
+        let backlog = transport.backlogMilliseconds()
+        defer { lastCongestion = congestion }
+        guard let previous = lastCongestion else { return }
+
+        let sent = congestion.packetsSent - previous.packetsSent
+        let resent = congestion.packetsResent - previous.packetsResent
+        let loss = sent > 0 ? Double(resent) / Double(sent) : 0
+        let trouble = loss > Self.lossToBackOff || backlog > Self.backlogToBackOff
+            || congestion.oldestUnackedAge > Self.waitToBackOff
+        let why = String(format: "resent %.1f%%, %ld ms queued, TV waiting %.0f ms",
+                         loss * 100, backlog, congestion.oldestUnackedAge * 1000)
+
+        if trouble {
+            cleanSince = now
+            guard currentBitrate > Self.minBitrate, now - lastDecrease >= 1 else { return }
+            lastDecrease = now
+            setBitrate(max(Self.minBitrate, currentBitrate * 7 / 10), encoder, why)
+        } else if now - cleanSince >= Self.cleanToIncrease, currentBitrate < Self.bitrate {
+            cleanSince = now
+            setBitrate(min(Self.bitrate, currentBitrate * 115 / 100), encoder, why)
+        }
+    }
+
+    private func setBitrate(_ bitrate: Int, _ encoder: H264Encoder, _ why: String) {
+        log("Bitrate: \(currentBitrate / 1000) → \(bitrate / 1000) kbps (\(why))")
+        currentBitrate = bitrate
+        encoder.setBitrate(bitrate)
+    }
+
     private func logStats() {
-        log(String(format: "Frames: %ld from screen (longest pause %.0f ms, up to %.0f ms old), %ld over 60 fps cap, %ld failed, %ld encoded (%ld repeats, longest gap %.0f ms); handling up to %.1f ms, %ld over 16 ms",
-                   framesIn, maxInGap * 1000, maxArrivalDelay * 1000, framesTooFast, framesFailed,
+        log(String(format: "Frames (target %ld kbps): %ld from screen (longest pause %.0f ms, up to %.0f ms old), %ld over 60 fps cap, %ld failed, %ld encoded (%ld repeats, longest gap %.0f ms); handling up to %.1f ms, %ld over 16 ms",
+                   currentBitrate / 1000, framesIn, maxInGap * 1000, maxArrivalDelay * 1000, framesTooFast, framesFailed,
                    framesEncoded, framesRepeated, maxEncodedGap * 1000, maxHandling * 1000, slowHandling))
         if audioEncoder != nil {
             log(String(format: "Audio: %ld buffers from app (%ld dropped as early), %.1f s silence filled, %ld AAC frames sent",
