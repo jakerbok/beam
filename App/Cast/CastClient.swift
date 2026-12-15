@@ -40,8 +40,11 @@ final class CastClient: ObservableObject {
     private var pendingMedia: CastMedia?
     private var appId = CastClient.defaultMediaReceiver
 
-    // Mirroring probe state
+    // Mirroring (Cast Streaming): OFFERs to try in order, and who wants the ANSWER
     private var probing = false
+    private var offers: [MirroringOffer] = []
+    private var onMirrorReady: ((_ host: NWEndpoint.Host, _ udpPort: UInt16) -> Void)?
+    private var remoteHost: NWEndpoint.Host?
     private var offerIndex = 0
     private var offerSeqNum = 0
     private var offerTimeout: DispatchWorkItem?
@@ -72,9 +75,25 @@ final class CastClient: ObservableObject {
         disconnect()
         appId = Self.mirroringReceiver
         probing = true
+        offers = MirroringOffer.variants
         offerIndex = 0
         status = "Probing \(device.name)…"
         append("Probe: launching mirroring receiver \(Self.mirroringReceiver)")
+        connect(to: device.endpoint)
+    }
+
+    /// Low-latency mirroring: launch the TV's mirroring receiver, send `offer`, and once
+    /// it's accepted call `onReady` with where to send the RTP packets.
+    func mirror(_ offer: MirroringOffer, to device: CastDevice,
+                onReady: @escaping (_ host: NWEndpoint.Host, _ udpPort: UInt16) -> Void) {
+        disconnect()
+        appId = Self.mirroringReceiver
+        probing = true
+        offers = [offer]
+        offerIndex = 0
+        onMirrorReady = onReady
+        status = "Connecting to \(device.name)…"
+        append("Launching mirroring receiver")
         connect(to: device.endpoint)
     }
 
@@ -97,13 +116,21 @@ final class CastClient: ObservableObject {
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, complete in
             complete(true)
         }, .main)
-        let connection = NWConnection(to: endpoint, using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
-        connection.stateUpdateHandler = { [weak self] state in
+        let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        if appId == Self.mirroringReceiver,
+           let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ip.version = .v4   // we send UDP to the same address; keep it plain IPv4
+        }
+        let connection = NWConnection(to: endpoint, using: parameters)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self else { return }
             switch state {
             case .ready:
                 self.status = "Connected, launching player…"
                 self.append("Connected")
+                if case let .hostPort(host, _)? = connection?.currentPath?.remoteEndpoint {
+                    self.remoteHost = host
+                }
                 self.send(CastNamespace.connection, to: self.platformId, ["type": "CONNECT"])
                 self.startHeartbeat()
                 self.send(CastNamespace.receiver, to: self.platformId,
@@ -125,6 +152,9 @@ final class CastClient: ObservableObject {
         offerTimeout?.cancel()
         offerTimeout = nil
         probing = false
+        offers = []
+        onMirrorReady = nil
+        remoteHost = nil
         heartbeat?.invalidate()
         heartbeat = nil
         if let connection {
@@ -316,12 +346,12 @@ final class CastClient: ObservableObject {
 
     private func sendNextOffer() {
         guard probing, let transportId else { return }
-        guard offerIndex < MirroringOffer.variants.count else {
+        guard offerIndex < offers.count else {
             append("Probe: ✗ no OFFER was accepted")
             status = "Probe: nothing accepted"
             return
         }
-        let offer = MirroringOffer.variants[offerIndex]
+        let offer = offers[offerIndex]
         offerSeqNum = Int.random(in: 1...1_000_000)
         append("Probe: offering \(offer.name)")
         send(CastNamespace.webrtc, to: transportId, offer.message(seqNum: offerSeqNum))
@@ -338,9 +368,9 @@ final class CastClient: ObservableObject {
     }
 
     private func handleAnswer(_ json: [String: Any], raw: String) {
-        guard probing, offerIndex < MirroringOffer.variants.count else { return }
+        guard probing, offerIndex < offers.count else { return }
         offerTimeout?.cancel()
-        let offer = MirroringOffer.variants[offerIndex]
+        let offer = offers[offerIndex]
         append("← ANSWER " + String(raw.prefix(400)))
 
         if json["result"] as? String == "ok", let answer = json["answer"] as? [String: Any] {
@@ -350,6 +380,15 @@ final class CastClient: ObservableObject {
             append("Probe: ✓ \(offer.name) accepted, UDP port \(port), streams: \(chosen.joined(separator: " + "))")
             status = "Probe: \(offer.name) accepted"
             probing = false
+            if let onMirrorReady {
+                self.onMirrorReady = nil
+                status = "Mirroring"
+                if let host = remoteHost, let udpPort = (answer["udpPort"] as? NSNumber)?.uint16Value {
+                    onMirrorReady(host, udpPort)
+                } else {
+                    append("Mirroring: ANSWER has no usable address/port")
+                }
+            }
         } else {
             let error = json["error"] as? [String: Any]
             var reason = "no details"

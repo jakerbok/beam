@@ -2,14 +2,23 @@ import ReplayKit
 
 /// Runs in a separate process while the screen broadcast is active:
 /// encodes the screen to a live HLS stream, serves it over Wi-Fi and tells
-/// the first Chromecast found to play it.
+/// the first Chromecast found to play it. In low-latency mode it instead streams
+/// over Cast Streaming (RTP/UDP) to the Chromecast's built-in mirroring receiver.
 final class SampleHandler: RPBroadcastSampleHandler {
+    enum Mode: String {
+        case hls
+        case castStreaming = "cs"
+
+        var name: String { self == .hls ? "HLS" : "low-latency (Cast Streaming)" }
+    }
+
     private let port: UInt16 = 8080
     private let store = SegmentStore()
     private let server = HTTPServer()
     private let discovery = CastDiscovery()
     private var cast: CastClient?
     private lazy var writer = HLSWriter(store: store) { [weak self] in self?.log($0) }
+    private lazy var streamer = CastStreamer { [weak self] in self?.log($0) }
 
     private let logLock = NSLock()
     private var logLines: [String] = []
@@ -19,9 +28,24 @@ final class SampleHandler: RPBroadcastSampleHandler {
     /// Chromecast chosen in the Beam app (its Bonjour service name). The app sends it
     /// over our local HTTP server; it's remembered for broadcasts started from Control Center.
     private var targetID = UserDefaults.standard.string(forKey: "targetDeviceID")
+    /// Mode chosen in the app, sent and remembered like `targetID`.
+    private var desiredMode = UserDefaults.standard.string(forKey: "mode").flatMap(Mode.init(rawValue:)) ?? .hls
+    /// Mode of this broadcast: read on ReplayKit's thread, so behind a lock. Fixed once casting starts.
+    private let modeLock = NSLock()
+    private var _mode = Mode.hls
+    private var mode: Mode {
+        get { modeLock.withLockCompat { _mode } }
+        set { modeLock.withLockCompat { _mode = newValue } }
+    }
+    private var startedAt = Date()
+    private var readyTimer: Timer?
+    private var loggedWaiting = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         log("Broadcast started")
+        startedAt = Date()
+        mode = desiredMode
+        log("Mode: \(mode.name)")
         guard let ip = NetworkInfo.wifiIPv4() else {
             return stop(with: "Beam: connect your iPhone to Wi-Fi first.")
         }
@@ -47,13 +71,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self?.castWhenReady()
             }
         }
-        DispatchQueue.main.async { self.discovery.start() }
+        DispatchQueue.main.async {
+            self.discovery.start()
+            // Low-latency mode has no segments to wait for; check readiness on a timer.
+            self.readyTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                self?.castWhenReady()
+            }
+        }
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         switch sampleBufferType {
-        case .video: writer.appendVideo(sampleBuffer)
-        case .audioApp: writer.appendAudio(sampleBuffer)
+        case .video:
+            if mode == .hls { writer.appendVideo(sampleBuffer) } else { streamer.appendVideo(sampleBuffer) }
+        case .audioApp:
+            if mode == .hls { writer.appendAudio(sampleBuffer) }   // low-latency audio: not yet
         case .audioMic: break
         @unknown default: break
         }
@@ -61,8 +93,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         log("Broadcast finished")
-        DispatchQueue.main.async { self.cast?.stop() }
+        DispatchQueue.main.async {
+            self.readyTimer?.invalidate()
+            self.cast?.stop()
+        }
         writer.stop()
+        streamer.stop()
         server.stop()
     }
 
@@ -79,18 +115,40 @@ final class SampleHandler: RPBroadcastSampleHandler {
             cast?.stop()
             cast = nil
             castStarted = false
+            if mode == .castStreaming { streamer.stop() }
             castWhenReady()
         }
     }
 
-    /// Waits until a few segments exist (so the player has something to buffer), then casts.
+    /// Called on main when the app's low-latency setting changes (or on its first push).
+    private func setMode(_ newMode: Mode) {
+        guard newMode != desiredMode else { return }
+        desiredMode = newMode
+        UserDefaults.standard.set(newMode.rawValue, forKey: "mode")
+        guard !castStarted else {
+            return log("Mode \(newMode.name) will be used the next time you start mirroring")
+        }
+        mode = newMode
+        log("Mode: \(newMode.name)")
+    }
+
+    /// HLS: waits until a few segments exist (so the player has something to buffer).
+    /// Low-latency: waits 1.5 s (so the app can send its settings). Then casts.
     private func castWhenReady() {
-        guard !castStarted, segmentsProduced >= 3 else { return }
+        guard !castStarted else { return }
+        let elapsed = Date().timeIntervalSince(startedAt)
+        switch mode {
+        case .hls: guard segmentsProduced >= 3 else { return }
+        case .castStreaming: guard elapsed >= 1.5 else { return }
+        }
         let device = targetID.flatMap { id in discovery.devices.first { $0.id == id } }
             ?? (targetID == nil ? discovery.devices.first : nil)
         guard let device else {
-            if segmentsProduced == 3 { log("Waiting for Chromecast \(targetID ?? "")…") }
-            if segmentsProduced >= 20 { stop(with: "Beam: the selected Chromecast wasn't found on this Wi-Fi network.") }
+            if !loggedWaiting {
+                loggedWaiting = true
+                log("Waiting for Chromecast \(targetID ?? "")…")
+            }
+            if elapsed >= 20 { stop(with: "Beam: the selected Chromecast wasn't found on this Wi-Fi network.") }
             return
         }
         castStarted = true
@@ -98,6 +156,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let cast = CastClient()
         cast.onLog = { [weak self] line in self?.log("Cast: \(line)") }
         self.cast = cast
+        if mode == .castStreaming {
+            writer.stop()   // in case it ran before the app switched us to low-latency
+            cast.mirror(streamer.makeOffer(), to: device) { [weak self] host, udpPort in
+                self?.streamer.start(host: host, port: udpPort)
+            }
+            return
+        }
         let media = CastMedia(
             url: URL(string: "http://\(phoneIP):\(port)/live.m3u8")!,
             title: "iPhone screen",
@@ -114,11 +179,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         switch path {
         case "/status":
             // Polled by the Beam app to know mirroring is running and which TV is used.
-            let json = (try? JSONSerialization.data(withJSONObject: ["target": currentTarget()])) ?? Data()
+            let json = (try? JSONSerialization.data(withJSONObject: currentStatus())) ?? Data()
             return .init(contentType: "application/json", body: json)
         case "/target":
             guard let id = query["id"], !id.isEmpty else { return .notFound }
-            DispatchQueue.main.async { self.setTarget(id) }
+            let newMode = query["mode"].flatMap(Mode.init(rawValue:))
+            DispatchQueue.main.async {
+                if let newMode { self.setMode(newMode) }
+                self.setTarget(id)
+            }
             return .init(body: Data("OK".utf8))
         case "/live.m3u8":
             guard let playlist = store.playlist() else { return .notFound }
@@ -161,8 +230,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         log("Device: thermal \(thermal), Low Power Mode \(info.isLowPowerModeEnabled ? "ON" : "off")")
     }
 
-    private func currentTarget() -> String {
-        DispatchQueue.main.sync { targetID ?? "" }
+    private func currentStatus() -> [String: String] {
+        DispatchQueue.main.sync { ["target": targetID ?? "", "mode": desiredMode.rawValue] }
     }
 
     private func stop(with message: String) {

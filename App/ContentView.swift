@@ -11,6 +11,7 @@ struct ContentView: View {
     @StateObject private var cast = CastClient()
     @StateObject private var link = MirrorLink()
     @AppStorage("selectedDeviceID") private var selectedID = ""
+    @AppStorage("lowLatency") private var lowLatency = false
 
     private var selected: CastDevice? {
         discovery.devices.first { $0.id == selectedID }
@@ -89,10 +90,13 @@ struct ContentView: View {
                     }
                     HStack {
                         BroadcastPicker().frame(width: 60, height: 60)
-                        Text("Mirrors your screen and sound to the selected Chromecast (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
+                        Text(lowLatency
+                             ? "Mirrors your screen to the selected Chromecast with under a second of delay. Experimental: no sound yet."
+                             : "Mirrors your screen and sound to the selected Chromecast (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    Toggle("Low-latency mode (experimental)", isOn: $lowLatency)
                 } header: {
                     Text("Screen mirroring")
                 } footer: {
@@ -118,6 +122,7 @@ struct ContentView: View {
         .onAppear {
             discovery.start()
             link.start()
+            link.mode = lowLatency ? "cs" : "hls"
             if !selectedID.isEmpty { link.targetID = selectedID }
         }
         .onChange(of: discovery.devices) { devices in
@@ -125,6 +130,9 @@ struct ContentView: View {
         }
         .onChange(of: selectedID) { id in
             link.targetID = id.isEmpty ? nil : id
+        }
+        .onChange(of: lowLatency) { on in
+            link.mode = on ? "cs" : "hls"
         }
     }
 }

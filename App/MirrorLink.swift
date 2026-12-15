@@ -1,7 +1,7 @@
 import Foundation
 
 /// Talks to the broadcast extension over its local HTTP server (port 8080):
-/// detects whether mirroring is running and tells it which Chromecast to use.
+/// detects whether mirroring is running and tells it which Chromecast and mode to use.
 /// (Free sideloading can't share settings between app and extension, so we use the network.)
 final class MirrorLink: ObservableObject {
     @Published private(set) var isMirroring = false
@@ -9,6 +9,11 @@ final class MirrorLink: ObservableObject {
     /// Bonjour service name of the Chromecast the user picked.
     var targetID: String? {
         didSet { if targetID != oldValue { pushTarget() } }
+    }
+
+    /// "hls" or "cs" (low-latency Cast Streaming); sent along with the target.
+    var mode = "hls" {
+        didSet { if mode != oldValue { pushTarget() } }
     }
 
     private var timer: Timer?
@@ -27,13 +32,14 @@ final class MirrorLink: ObservableObject {
 
     private func poll() {
         session.dataTask(with: base.appendingPathComponent("status")) { [weak self] data, _, error in
-            let current = data
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                .flatMap { $0["target"] as? String }
+            let status = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let current = status?["target"] as? String
+            let currentMode = status?["mode"] as? String
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isMirroring = error == nil && current != nil
-                if self.isMirroring, let targetID = self.targetID, current != targetID { self.pushTarget() }
+                if self.isMirroring, self.targetID != nil,
+                   current != self.targetID || currentMode != self.mode { self.pushTarget() }
             }
         }.resume()
     }
@@ -42,7 +48,7 @@ final class MirrorLink: ObservableObject {
         guard let targetID,
               var components = URLComponents(url: base.appendingPathComponent("target"), resolvingAgainstBaseURL: false)
         else { return }
-        components.queryItems = [URLQueryItem(name: "id", value: targetID)]
+        components.queryItems = [URLQueryItem(name: "id", value: targetID), URLQueryItem(name: "mode", value: mode)]
         guard let url = components.url else { return }
         session.dataTask(with: url) { _, _, _ in }.resume()
     }
