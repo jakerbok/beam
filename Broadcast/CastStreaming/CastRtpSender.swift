@@ -29,6 +29,7 @@ final class CastRtpSender {
     }
 
     private let name: String         // "video" / "audio", for the log
+    private let urgent: Bool         // audio: small and latency-critical, so it goes ahead of video
     private let keys: MirroringOffer.Keys
     private let timebase: Double
     private let transport: CastTransport
@@ -47,13 +48,13 @@ final class CastRtpSender {
     private var ackedThrough: UInt32?            // the TV has every frame up to and including this
     private var lastAckProgress = CastTransport.hostNow()
     private var reportedStuck = false
-    private var askedKeyFrameWhileStuck = false
+    private var loggedWaiting = false
     private var resendBudget = 0                 // bytes we may still resend in this 250 ms window
     private let maxHistory: Int
     private let resendBytesPerTick: Int
     private static let resendInterval = 0.04     // don't resend the same packet more often than this
     private static let stuckAfter = 3.0          // seconds without ACK progress → give up
-    private static let keyFrameAfter = 1.0       // seconds without ACK progress → send a key frame the TV can skip to
+    private static let reportWaitingAfter = 1.0  // seconds without ACK progress → log what the TV is waiting for
     private static let allPacketsLost: UInt16 = 0xFFFF
     private static let lastPacket: UInt16 = 0xFFFE
 
@@ -77,13 +78,14 @@ final class CastRtpSender {
 
     /// `maxBitrate` sizes the resend budget; `maxHistory` is in frames (a few seconds' worth).
     init(name: String, transport: CastTransport, keys: MirroringOffer.Keys, timebase: Int,
-         maxBitrate: Int, maxHistory: Int, log: @escaping (String) -> Void) {
+         maxBitrate: Int, maxHistory: Int, urgent: Bool, log: @escaping (String) -> Void) {
         self.name = name
+        self.urgent = urgent
         self.transport = transport
         self.keys = keys
         self.timebase = Double(timebase)
         self.maxHistory = maxHistory
-        self.resendBytesPerTick = max(maxBitrate / 8 / 4, 32_000)   // ≈ the stream's own bitrate (tick = 250 ms)
+        self.resendBytesPerTick = max(maxBitrate * 3 / 2 / 8 / 4, 32_000)   // 1.5x the stream's bitrate (tick = 250 ms)
         self.log = log
 
         transport.queue.async { [weak self] in
@@ -152,7 +154,7 @@ final class CastRtpSender {
             octetCount &+= UInt32(end - start)
         }
 
-        transport.send(packets)
+        transport.send(packets, urgent: urgent)
         let now = CastTransport.hostNow()
         history[frameId] = SentFrame(packets: packets, isKeyFrame: isKeyFrame, bytes: payload.count,
                                      lastSent: Array(repeating: now, count: count),
@@ -243,7 +245,7 @@ final class CastRtpSender {
         if ackedThrough.map({ frameId > $0 }) ?? true {
             ackedThrough = frameId
             lastAckProgress = CastTransport.hostNow()
-            askedKeyFrameWhileStuck = false
+            loggedWaiting = false
             history = history.filter { $0.key > frameId }
         }
     }
@@ -282,7 +284,7 @@ final class CastRtpSender {
         history[frameId] = frame
         guard !resend.isEmpty else { return }
         packetsResent += resend.count
-        transport.send(resend)
+        transport.send(resend, urgent: true)
     }
 
     private func checkStuck() {
@@ -291,11 +293,11 @@ final class CastRtpSender {
         let stalled = CastTransport.hostNow() - lastAckProgress
         let missing = acked &+ 1
 
-        if stalled > Self.keyFrameAfter, !askedKeyFrameWhileStuck {
-            // The receiver can skip a missing frame once a later key frame is complete.
-            askedKeyFrameWhileStuck = true
-            log("RTP \(name): TV waiting \(String(format: "%.1f", stalled)) s for frame \(missing); \(describe(missing)); sending a key frame")
-            onKeyFrameRequest?()
+        // (Forcing a key frame here backfired: on a struggling link its ~100-packet burst lost its
+        // tail too and became the next stall. The TV sends a PLI itself if it wants one.)
+        if stalled > Self.reportWaitingAfter, !loggedWaiting {
+            loggedWaiting = true
+            log("RTP \(name): TV waiting \(String(format: "%.1f", stalled)) s for frame \(missing); \(describe(missing))")
         }
         guard stalled > Self.stuckAfter else { return }
         reportedStuck = true
@@ -341,7 +343,7 @@ final class CastRtpSender {
         packet.appendBE(rtpTime(atHostSeconds: now))
         packet.appendBE(packetCount)
         packet.appendBE(octetCount)
-        transport.send([packet])
+        transport.send([packet], urgent: true)
     }
 
     /// RTP time for a host time, on the transport's shared clock (so audio and video line up).

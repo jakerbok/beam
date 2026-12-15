@@ -35,7 +35,9 @@ final class H264Encoder {
         set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)   // no B-frames: decode order = display order
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: 60))
-        set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2))
+        // Key frames are ~10x a normal frame. Lost packets are resent, and the TV asks for a key
+        // frame when it needs one, so a periodic one is only a backstop.
+        set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 10))
         setBitrate(bitrate)
         VTCompressionSessionPrepareToEncodeFrames(session)
     }

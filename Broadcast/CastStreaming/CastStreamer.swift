@@ -96,7 +96,7 @@ final class CastStreamer {
             log("Low-latency: streaming to \(host):\(port), video\(audioAccepted ? " + audio" : audioKeys != nil ? " (TV declined audio)" : "")")
 
             let videoSender = CastRtpSender(name: "video", transport: transport, keys: videoKeys, timebase: 90_000,
-                                            maxBitrate: Self.bitrate, maxHistory: 300, log: log)
+                                            maxBitrate: Self.bitrate, maxHistory: 600, urgent: false, log: log)   // 10 s at 60 fps
             videoSender.onKeyFrameRequest = { [weak self] in
                 self?.queue.async { self?.forceKeyFrame = true }
             }
@@ -113,7 +113,7 @@ final class CastStreamer {
 
             if audioAccepted, let audioKeys {
                 let audioSender = CastRtpSender(name: "audio", transport: transport, keys: audioKeys, timebase: 48_000,
-                                                maxBitrate: Self.audioBitrate, maxHistory: 250, log: log)
+                                                maxBitrate: Self.audioBitrate, maxHistory: 500, urgent: true, log: log)
                 audioSender.onStuck = { [weak self] reason in
                     DispatchQueue.main.async { self?.onStuck?(reason) }
                 }

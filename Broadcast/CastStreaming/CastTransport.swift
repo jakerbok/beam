@@ -3,7 +3,9 @@ import Network
 
 /// One UDP socket to the TV's mirroring receiver, shared by all RTP streams of a session
 /// (the receiver learns our address from the first packet and sends all RTCP back there).
-/// Routes the TV's RTCP feedback to the stream it is about, by SSRC.
+/// Routes the TV's RTCP feedback to the stream it is about, by SSRC, and paces outgoing
+/// packets: a key frame is ~150 packets, and sent in one burst it overflows the Chromecast's
+/// Wi-Fi buffer (Chrome's sender paces for the same reason).
 /// Everything here, and in the streams using it, runs on `queue`.
 final class CastTransport {
     /// Maps host time to NTP time: shared by all streams so their sender reports agree (lip sync).
@@ -24,6 +26,17 @@ final class CastTransport {
     private var handlers: [UInt32: ([UInt8]) -> Void] = [:]   // media SSRC → RTCP feedback handler
     private var everHeardFromTV = false
 
+    // Pacing: up to `burst` packets every 4 ms (~14 Mbps of 1400-byte packets), urgent ones first.
+    // Stalls always lost the *tail* of a burst, so keep bursts short.
+    private static let burst = 5
+    private var urgentQueue: [Data] = []        // RTCP, audio, resends
+    private var urgentHead = 0
+    private var normalQueue: [Data] = []        // first transmissions of video frames
+    private var normalHead = 0
+    private var pacer: DispatchSourceTimer?
+    private var maxBacklog = 0                  // packets waiting, for the log
+    private var ticks = 0
+
     init(host: NWEndpoint.Host, port: UInt16, log: @escaping (String) -> Void) {
         self.log = log
         connection = NWConnection(host: host, port: NWEndpoint.Port(rawValue: port)!, using: .udp)
@@ -43,6 +56,12 @@ final class CastTransport {
         }
         connection.start(queue: queue)
         receive()
+
+        let pacer = DispatchSource.makeTimerSource(queue: queue)
+        pacer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
+        pacer.setEventHandler { [weak self] in self?.pace() }
+        pacer.resume()
+        self.pacer = pacer
     }
 
     /// Call on `queue`. `handler` gets each RTCP feedback packet (PSFB) about `ssrc`.
@@ -50,20 +69,52 @@ final class CastTransport {
         handlers[ssrc] = handler
     }
 
-    func send(_ packets: [Data]) {
-        connection.batch {
-            for packet in packets {
-                connection.send(content: packet, completion: .contentProcessed { [weak self] error in
-                    if error != nil { self?.sendErrors += 1 }
-                })
-            }
-        }
+    /// Call on `queue`. Queues packets for the pacer; `urgent` ones go out before any video.
+    func send(_ packets: [Data], urgent: Bool) {
+        if urgent { urgentQueue += packets } else { normalQueue += packets }
     }
 
     func stop() {
         queue.sync {
+            pacer?.cancel()
+            pacer = nil
+            urgentQueue.removeAll()
+            normalQueue.removeAll()
             handlers.removeAll()
             connection.cancel()
+        }
+    }
+
+    private func pace() {
+        let backlog = (urgentQueue.count - urgentHead) + (normalQueue.count - normalHead)
+        maxBacklog = max(maxBacklog, backlog)
+        ticks += 1
+        if ticks % 1250 == 0 {   // every 5 s
+            if maxBacklog > Self.burst {
+                log("Pacer: up to \(maxBacklog) packets queued (≈\(maxBacklog / Self.burst * 4) ms)")
+            }
+            maxBacklog = 0
+        }
+        guard backlog > 0, isReady else { return }
+
+        var batch: [Data] = []
+        while batch.count < Self.burst, urgentHead < urgentQueue.count {
+            batch.append(urgentQueue[urgentHead])
+            urgentHead += 1
+        }
+        while batch.count < Self.burst, normalHead < normalQueue.count {
+            batch.append(normalQueue[normalHead])
+            normalHead += 1
+        }
+        if urgentHead == urgentQueue.count { urgentQueue.removeAll(keepingCapacity: true); urgentHead = 0 }
+        if normalHead == normalQueue.count { normalQueue.removeAll(keepingCapacity: true); normalHead = 0 }
+
+        connection.batch {
+            for packet in batch {
+                connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+                    if error != nil { self?.sendErrors += 1 }
+                })
+            }
         }
     }
 
