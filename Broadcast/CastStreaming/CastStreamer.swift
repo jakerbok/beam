@@ -8,7 +8,10 @@ import ReplayKit
 /// screen frames → upright 1920x1080 → hardware H.264, and app audio → 48 kHz AAC, sent as
 /// encrypted RTP over one UDP socket to the Chromecast's built-in mirroring receiver.
 final class CastStreamer {
-    static let bitrate = 4_000_000          // ceiling (and what the OFFER announces)
+    /// Ceiling (and what the OFFER announces). The 3rd gen Chromecast decodes far more; the limit
+    /// is the Wi-Fi, so sessions start below it and the controller finds what the link sustains.
+    static let bitrate = 8_000_000
+    static let startBitrate = 6_000_000
     static let minBitrate = 1_000_000
     static let audioBitrate = 128_000
     static let targetDelayMs = 400
@@ -43,13 +46,15 @@ final class CastStreamer {
     private let repeatAfter = CMTime(value: 1, timescale: 2)    // static screen: re-send every 500 ms
 
     // Bitrate control: back off when the link struggles, creep back up when it's clean
-    private var currentBitrate = CastStreamer.bitrate
+    private var currentBitrate = CastStreamer.startBitrate
     private var lastAdapt = CastStreamer.hostNow()
     private var lastDecrease = 0.0
     private var cleanSince = CastStreamer.hostNow()
     private var lastCongestion: CastRtpSender.Congestion?
     private static let lossToBackOff = 0.02        // >2% of video packets resent in a second
-    private static let backlogToBackOff = 150      // ms of packets waiting on the phone
+    /// ms of packets waiting on the phone. Above one key frame's worth at the ceiling
+    /// (~300 packets ≈ 230 ms at the pacer's ~14 Mbps), so a single key frame doesn't count.
+    private static let backlogToBackOff = 300
     private static let waitToBackOff = 0.4         // s the TV has been missing a frame (its whole buffer)
     private static let cleanToIncrease = 5.0       // s without trouble before stepping up
 
@@ -117,7 +122,7 @@ final class CastStreamer {
             }
             self.videoSender = videoSender
             encoder = H264Encoder(
-                width: FrameProcessor.width, height: FrameProcessor.height, bitrate: Self.bitrate,
+                width: FrameProcessor.width, height: FrameProcessor.height, bitrate: Self.startBitrate,
                 onFrame: { [weak videoSender] frame in
                     videoSender?.send(frame.data, isKeyFrame: frame.isKeyFrame, pts: frame.pts)
                 },
@@ -137,7 +142,7 @@ final class CastStreamer {
                 nextAudioPTS = CMClockGetTime(CMClockGetHostTimeClock())
             }
 
-            currentBitrate = Self.bitrate
+            currentBitrate = Self.startBitrate
             lastCongestion = nil
             cleanSince = Self.hostNow()
 
