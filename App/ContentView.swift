@@ -12,6 +12,13 @@ struct ContentView: View {
     @StateObject private var link = MirrorLink()
     @AppStorage("selectedDeviceID") private var selectedID = ""
     @AppStorage("lowLatency") private var lowLatency = false
+    @AppStorage("lowLatencySound") private var lowLatencySound = true
+
+    /// Sent to the broadcast extension: "hls", "cs" (low-latency) or "csa" (low-latency with sound).
+    private var mirrorMode: String {
+        guard lowLatency else { return "hls" }
+        return lowLatencySound ? "csa" : "cs"
+    }
 
     private var selected: CastDevice? {
         discovery.devices.first { $0.id == selectedID }
@@ -91,12 +98,15 @@ struct ContentView: View {
                     HStack {
                         BroadcastPicker().frame(width: 60, height: 60)
                         Text(lowLatency
-                             ? "Mirrors your screen to the selected Chromecast with under a second of delay. Experimental: no sound yet."
+                             ? "Mirrors your screen\(lowLatencySound ? " and sound" : "") to the selected Chromecast with under a second of delay. Experimental."
                              : "Mirrors your screen and sound to the selected Chromecast (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                     Toggle("Low-latency mode (experimental)", isOn: $lowLatency)
+                    if lowLatency {
+                        Toggle("Sound in low-latency mode", isOn: $lowLatencySound)
+                    }
                 } header: {
                     Text("Screen mirroring")
                 } footer: {
@@ -122,7 +132,7 @@ struct ContentView: View {
         .onAppear {
             discovery.start()
             link.start()
-            link.mode = lowLatency ? "cs" : "hls"
+            link.mode = mirrorMode
             if !selectedID.isEmpty { link.targetID = selectedID }
         }
         .onChange(of: discovery.devices) { devices in
@@ -131,8 +141,11 @@ struct ContentView: View {
         .onChange(of: selectedID) { id in
             link.targetID = id.isEmpty ? nil : id
         }
-        .onChange(of: lowLatency) { on in
-            link.mode = on ? "cs" : "hls"
+        .onChange(of: lowLatency) { _ in
+            link.mode = mirrorMode
+        }
+        .onChange(of: lowLatencySound) { _ in
+            link.mode = mirrorMode
         }
     }
 }

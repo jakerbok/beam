@@ -43,7 +43,7 @@ final class CastClient: ObservableObject {
     // Mirroring (Cast Streaming): OFFERs to try in order, and who wants the ANSWER
     private var probing = false
     private var offers: [MirroringOffer] = []
-    private var onMirrorReady: ((_ host: NWEndpoint.Host, _ udpPort: UInt16) -> Void)?
+    private var onMirrorReady: ((_ host: NWEndpoint.Host, _ udpPort: UInt16, _ acceptedStreams: [Int]) -> Void)?
     private var remoteHost: NWEndpoint.Host?
     private var offerIndex = 0
     private var offerSeqNum = 0
@@ -83,9 +83,10 @@ final class CastClient: ObservableObject {
     }
 
     /// Low-latency mirroring: launch the TV's mirroring receiver, send `offer`, and once
-    /// it's accepted call `onReady` with where to send the RTP packets.
+    /// it's accepted call `onReady` with where to send the RTP packets and which of the
+    /// offered streams (by index) the TV accepted.
     func mirror(_ offer: MirroringOffer, to device: CastDevice,
-                onReady: @escaping (_ host: NWEndpoint.Host, _ udpPort: UInt16) -> Void) {
+                onReady: @escaping (_ host: NWEndpoint.Host, _ udpPort: UInt16, _ acceptedStreams: [Int]) -> Void) {
         disconnect()
         appId = Self.mirroringReceiver
         probing = true
@@ -384,7 +385,7 @@ final class CastClient: ObservableObject {
                 self.onMirrorReady = nil
                 status = "Mirroring"
                 if let host = remoteHost, let udpPort = (answer["udpPort"] as? NSNumber)?.uint16Value {
-                    onMirrorReady(host, udpPort)
+                    onMirrorReady(host, udpPort, answer["sendIndexes"] as? [Int] ?? [])
                 } else {
                     append("Mirroring: ANSWER has no usable address/port")
                 }

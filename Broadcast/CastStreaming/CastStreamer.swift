@@ -1,13 +1,15 @@
+import AVFoundation
 import CoreMedia
 import ImageIO
 import Network
 import ReplayKit
 
 /// Low-latency mirroring over Cast Streaming (the protocol behind Chrome's tab casting):
-/// screen frames → upright 1920x1080 → hardware H.264 → encrypted RTP over UDP to the
-/// Chromecast's built-in mirroring receiver. Video only for now.
+/// screen frames → upright 1920x1080 → hardware H.264, and app audio → 48 kHz AAC, sent as
+/// encrypted RTP over one UDP socket to the Chromecast's built-in mirroring receiver.
 final class CastStreamer {
     static let bitrate = 4_000_000
+    static let audioBitrate = 128_000
     static let targetDelayMs = 400
 
     /// Called on main when the session can't recover (the TV is stuck): restart it.
@@ -16,13 +18,20 @@ final class CastStreamer {
     private let log: (String) -> Void
     private let queue = DispatchQueue(label: "beam.cs")
     private let frames = FrameProcessor()
+    private let resampler = AudioResampler()
 
-    private var keys: MirroringOffer.Keys?
+    // Session
+    private var videoKeys: MirroringOffer.Keys?
+    private var audioKeys: MirroringOffer.Keys?
+    private var transport: CastTransport?
+    private var videoSender: CastRtpSender?
+    private var audioSender: CastRtpSender?
     private var encoder: H264Encoder?
-    private var sender: CastRtpSender?
+    private var audioEncoder: AACEncoder?
     private var repeatTimer: DispatchSourceTimer?
     private var forceKeyFrame = false
 
+    // Video timeline
     private var lastFrame: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
     private var lastHostTime = CMTime.invalid
@@ -31,6 +40,11 @@ final class CastStreamer {
     /// The 13 ms floor leaves room for jitter in ReplayKit's 16.7 ms frame timing.
     private let minFrameGap = CMTime(value: 1, timescale: 75)
     private let repeatAfter = CMTime(value: 1, timescale: 2)    // static screen: re-send every 500 ms
+
+    // Audio timeline: continuous from the first app-audio buffer; gaps are filled with silence
+    private var nextAudioPTS = CMTime.invalid
+    private var loggedAudio = false
+    private static let audioSlack = 0.05          // seconds a buffer may be off before we fill or drop
 
     // Frame-timing diagnostics (for choppiness), logged every 5 s
     private var statsStart = CastStreamer.hostNow()
@@ -46,39 +60,74 @@ final class CastStreamer {
     private var maxArrivalDelay = 0.0   // how old frames are when ReplayKit hands them to us
     private var maxHandling = 0.0       // how long we hold ReplayKit's thread per frame (incl. waiting for `queue`)
     private var slowHandling = 0        // frames that took over 16 ms
+    // Audio diagnostics
+    private var audioBuffersIn = 0
+    private var audioBuffersDropped = 0 // too far ahead of real time
+    private var silenceFilled = 0.0     // seconds
+    private var audioFramesOut = 0
 
     init(log: @escaping (String) -> Void) {
         self.log = log
     }
 
-    /// New encryption keys and SSRC for a session; send the result to the TV.
-    func makeOffer() -> MirroringOffer {
-        let keys = MirroringOffer.Keys.random(ssrc: 500_001...1_000_000, payloadType: MirroringOffer.h264PayloadType)
-        queue.sync { self.keys = keys }
-        return MirroringOffer.h264Only(keys, maxBitRate: Self.bitrate, targetDelayMs: Self.targetDelayMs)
+    /// New encryption keys and SSRCs for a session; send the result to the TV.
+    func makeOffer(withAudio: Bool) -> MirroringOffer {
+        let video = MirroringOffer.randomVideoKeys()
+        let audio = withAudio ? MirroringOffer.randomAudioKeys() : nil
+        queue.sync {
+            videoKeys = video
+            audioKeys = audio
+        }
+        return MirroringOffer.lowLatency(video: video, audio: audio, maxBitRate: Self.bitrate,
+                                         audioBitRate: Self.audioBitrate, targetDelayMs: Self.targetDelayMs)
     }
 
-    /// The TV accepted the OFFER: start encoding and sending.
-    func start(host: NWEndpoint.Host, port: UInt16) {
+    /// The TV accepted the OFFER: start encoding and sending the streams it accepted.
+    func start(host: NWEndpoint.Host, port: UInt16, acceptedStreams: [Int]) {
         queue.sync {
-            guard let keys, sender == nil else { return }
-            log("Low-latency: streaming to \(host):\(port)")
-            let sender = CastRtpSender(host: host, port: port, keys: keys, timebase: 90_000, log: log)
-            sender.onKeyFrameRequest = { [weak self] in
+            guard let videoKeys, transport == nil else { return }
+            let transport = CastTransport(host: host, port: port, log: log)
+            self.transport = transport
+
+            // Stream indexes are as in MirroringOffer.lowLatency: audio 0 and video 1, or video 0 alone.
+            let audioAccepted = audioKeys != nil && acceptedStreams.contains(0)
+            let videoIndex = audioKeys != nil ? 1 : 0
+            if !acceptedStreams.contains(videoIndex) { log("Low-latency: TV did not accept the video stream?") }
+            log("Low-latency: streaming to \(host):\(port), video\(audioAccepted ? " + audio" : audioKeys != nil ? " (TV declined audio)" : "")")
+
+            let videoSender = CastRtpSender(name: "video", transport: transport, keys: videoKeys, timebase: 90_000,
+                                            maxBitrate: Self.bitrate, maxHistory: 300, log: log)
+            videoSender.onKeyFrameRequest = { [weak self] in
                 self?.queue.async { self?.forceKeyFrame = true }
             }
-            sender.onStuck = { [weak self] reason in
+            videoSender.onStuck = { [weak self] reason in
                 DispatchQueue.main.async { self?.onStuck?(reason) }
             }
-            self.sender = sender
+            self.videoSender = videoSender
             encoder = H264Encoder(
                 width: FrameProcessor.width, height: FrameProcessor.height, bitrate: Self.bitrate,
-                onFrame: { [weak sender] frame in sender?.send(frame) },
+                onFrame: { [weak videoSender] frame in
+                    videoSender?.send(frame.data, isKeyFrame: frame.isKeyFrame, pts: frame.pts)
+                },
                 onError: { [weak self] message in self?.log("Encoder: \(message)") })
+
+            if audioAccepted, let audioKeys {
+                let audioSender = CastRtpSender(name: "audio", transport: transport, keys: audioKeys, timebase: 48_000,
+                                                maxBitrate: Self.audioBitrate, maxHistory: 250, log: log)
+                audioSender.onStuck = { [weak self] reason in
+                    DispatchQueue.main.async { self?.onStuck?(reason) }
+                }
+                self.audioSender = audioSender
+                audioEncoder = AACEncoder(inputFormat: resampler.outputFormat, bitrate: Self.audioBitrate,
+                                          onError: { [weak self] message in self?.log("Audio: \(message)") })
+                // Start the audio track now (silence until the app plays something): the TV may
+                // wait for audio before it plays anything.
+                nextAudioPTS = CMClockGetTime(CMClockGetHostTimeClock())
+            }
 
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
-            timer.setEventHandler { [weak self] in self?.repeatIfIdle() }
+            timer.setEventHandler { [weak self] in self?.tick() }
             timer.resume()
             repeatTimer = timer
         }
@@ -90,19 +139,28 @@ final class CastStreamer {
             repeatTimer = nil
             encoder?.invalidate()
             encoder = nil
-            sender?.stop()
-            sender = nil
-            keys = nil
+            audioEncoder = nil
+            videoSender?.stop()
+            videoSender = nil
+            audioSender?.stop()
+            audioSender = nil
+            transport?.stop()
+            transport = nil
+            videoKeys = nil
+            audioKeys = nil
             lastFrame = nil
             lastPTS = .invalid
             lastHostTime = .invalid
+            nextAudioPTS = .invalid
+            loggedAudio = false
             lastInHost = nil
             lastEncodedPTS = nil
             forceKeyFrame = false
         }
     }
 
-    /// Called on ReplayKit's thread.
+    // MARK: - Video (called on ReplayKit's thread)
+
     func appendVideo(_ sampleBuffer: CMSampleBuffer) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -140,6 +198,29 @@ final class CastStreamer {
         }
     }
 
+    // MARK: - Audio (called on ReplayKit's thread)
+
+    func appendAudio(_ sampleBuffer: CMSampleBuffer) {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        queue.sync {
+            guard audioEncoder != nil else { return }   // not streaming audio
+            audioBuffersIn += 1
+            guard let converted = resampler.convert(sampleBuffer), nextAudioPTS.isValid else { return }
+            if !loggedAudio {
+                loggedAudio = true
+                log("Audio: receiving app sound")
+            }
+            // Keep the audio timeline within ±50 ms of real time so it stays in sync with the video.
+            let gap = CMTimeGetSeconds(CMTimeSubtract(pts, nextAudioPTS))
+            if gap > Self.audioSlack { appendSilence(until: pts) }
+            if gap < -Self.audioSlack {
+                audioBuffersDropped += 1
+                return
+            }
+            appendPCM(converted)
+        }
+    }
+
     // MARK: - On `queue`
 
     private func encode(_ frame: CVPixelBuffer, at pts: CMTime) {
@@ -154,8 +235,39 @@ final class CastStreamer {
         lastHostTime = CMClockGetTime(CMClockGetHostTimeClock())
     }
 
-    private func repeatIfIdle() {
+    private func appendPCM(_ buffer: AVAudioPCMBuffer) {
+        guard let audioEncoder, let audioSender else { return }
+        for frame in audioEncoder.append(buffer, pts: nextAudioPTS) {
+            audioSender.send(frame.data, isKeyFrame: true, pts: frame.pts)   // every audio frame is independent
+            audioFramesOut += 1
+        }
+        nextAudioPTS = CMTimeAdd(nextAudioPTS, CMTime(value: CMTimeValue(buffer.frameLength),
+                                                      timescale: CMTimeScale(AudioResampler.sampleRate)))
+    }
+
+    private func appendSilence(until end: CMTime) {
+        var remaining = CMTimeGetSeconds(CMTimeSubtract(end, nextAudioPTS))
+        silenceFilled += max(remaining, 0)
+        while remaining > 0.001 {
+            let chunk = min(remaining, 0.1)
+            guard let silence = resampler.silence(frames: AVAudioFrameCount(chunk * AudioResampler.sampleRate)) else { return }
+            appendPCM(silence)
+            remaining -= chunk
+        }
+    }
+
+    /// Every 100 ms: re-send the last frame on a static screen, keep audio flowing when nothing
+    /// plays (the receiver expects a continuous audio track), and log stats every 5 s.
+    private func tick() {
         if Self.hostNow() - statsStart >= 5 { logStats() }
+
+        if nextAudioPTS.isValid {
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            if CMTimeGetSeconds(CMTimeSubtract(now, nextAudioPTS)) > 0.3 {
+                appendSilence(until: CMTimeSubtract(now, CMTime(value: 1, timescale: 10)))
+            }
+        }
+
         guard let frame = lastFrame, lastPTS.isValid, lastHostTime.isValid else { return }
         let idle = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), lastHostTime)
         if CMTimeCompare(idle, repeatAfter) >= 0 {
@@ -168,6 +280,10 @@ final class CastStreamer {
         log(String(format: "Frames: %ld from screen (longest pause %.0f ms, up to %.0f ms old), %ld over 60 fps cap, %ld failed, %ld encoded (%ld repeats, longest gap %.0f ms); handling up to %.1f ms, %ld over 16 ms",
                    framesIn, maxInGap * 1000, maxArrivalDelay * 1000, framesTooFast, framesFailed,
                    framesEncoded, framesRepeated, maxEncodedGap * 1000, maxHandling * 1000, slowHandling))
+        if audioEncoder != nil {
+            log(String(format: "Audio: %ld buffers from app (%ld dropped as early), %.1f s silence filled, %ld AAC frames sent",
+                       audioBuffersIn, audioBuffersDropped, silenceFilled, audioFramesOut))
+        }
         statsStart = Self.hostNow()
         framesIn = 0
         framesTooFast = 0
@@ -179,6 +295,10 @@ final class CastStreamer {
         maxArrivalDelay = 0
         maxHandling = 0
         slowHandling = 0
+        audioBuffersIn = 0
+        audioBuffersDropped = 0
+        silenceFilled = 0
+        audioFramesOut = 0
     }
 
     private static func hostNow() -> Double {

@@ -11,7 +11,7 @@ final class MirrorLink: ObservableObject {
         didSet { if targetID != oldValue { pushTarget() } }
     }
 
-    /// "hls" or "cs" (low-latency Cast Streaming); sent along with the target.
+    /// "hls", "cs" (low-latency Cast Streaming) or "csa" (low-latency with sound); sent along with the target.
     var mode = "hls" {
         didSet { if mode != oldValue { pushTarget() } }
     }

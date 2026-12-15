@@ -7,9 +7,17 @@ import ReplayKit
 final class SampleHandler: RPBroadcastSampleHandler {
     enum Mode: String {
         case hls
-        case castStreaming = "cs"
+        case castStreaming = "cs"              // low-latency, video only
+        case castStreamingWithSound = "csa"    // low-latency, video + app audio
 
-        var name: String { self == .hls ? "HLS" : "low-latency (Cast Streaming)" }
+        var isLowLatency: Bool { self != .hls }
+        var name: String {
+            switch self {
+            case .hls: return "HLS"
+            case .castStreaming: return "low-latency (Cast Streaming), no sound"
+            case .castStreamingWithSound: return "low-latency (Cast Streaming) with sound"
+            }
+        }
     }
 
     private let port: UInt16 = 8080
@@ -87,7 +95,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case .video:
             if mode == .hls { writer.appendVideo(sampleBuffer) } else { streamer.appendVideo(sampleBuffer) }
         case .audioApp:
-            if mode == .hls { writer.appendAudio(sampleBuffer) }   // low-latency audio: not yet
+            switch mode {
+            case .hls: writer.appendAudio(sampleBuffer)
+            case .castStreamingWithSound: streamer.appendAudio(sampleBuffer)
+            case .castStreaming: break
+            }
         case .audioMic: break
         @unknown default: break
         }
@@ -117,14 +129,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
             cast?.stop()
             cast = nil
             castStarted = false
-            if mode == .castStreaming { streamer.stop() }
+            if mode.isLowLatency { streamer.stop() }
             castWhenReady()
         }
     }
 
     /// Called on main when the TV can't recover from lost packets: start a fresh session.
     private func restartLowLatency(_ reason: String) {
-        guard castStarted, mode == .castStreaming else { return }
+        guard castStarted, mode.isLowLatency else { return }
         restarts += 1
         log("Restarting low-latency session (#\(restarts)): \(reason)")
         cast?.stop()
@@ -153,7 +165,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let elapsed = Date().timeIntervalSince(startedAt)
         switch mode {
         case .hls: guard segmentsProduced >= 3 else { return }
-        case .castStreaming: guard elapsed >= 1.5 else { return }
+        case .castStreaming, .castStreamingWithSound: guard elapsed >= 1.5 else { return }
         }
         let device = targetID.flatMap { id in discovery.devices.first { $0.id == id } }
             ?? (targetID == nil ? discovery.devices.first : nil)
@@ -170,10 +182,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let cast = CastClient()
         cast.onLog = { [weak self] line in self?.log("Cast: \(line)") }
         self.cast = cast
-        if mode == .castStreaming {
+        if mode.isLowLatency {
             writer.stop()   // in case it ran before the app switched us to low-latency
-            cast.mirror(streamer.makeOffer(), to: device) { [weak self] host, udpPort in
-                self?.streamer.start(host: host, port: udpPort)
+            let offer = streamer.makeOffer(withAudio: mode == .castStreamingWithSound)
+            cast.mirror(offer, to: device) { [weak self] host, udpPort, accepted in
+                self?.streamer.start(host: host, port: udpPort, acceptedStreams: accepted)
             }
             return
         }

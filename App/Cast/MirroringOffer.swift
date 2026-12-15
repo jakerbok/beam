@@ -35,14 +35,30 @@ struct MirroringOffer {
 
     /// Payload types from Open Screen's RtpPayloadType enum.
     static let h264PayloadType: UInt8 = 101
+    static let aacPayloadType: UInt8 = 97
 
-    /// Low-latency mirroring, step 1: video only (audio comes later).
-    static func h264Only(_ keys: Keys, maxBitRate: Int, targetDelayMs: Int) -> MirroringOffer {
-        var fields = video(index: 0, codec: "h264", keys: keys)
+    static func randomVideoKeys() -> Keys { Keys.random(ssrc: 500_001...1_000_000, payloadType: h264PayloadType) }
+    static func randomAudioKeys() -> Keys { Keys.random(ssrc: 1...500_000, payloadType: aacPayloadType) }
+
+    /// Low-latency mirroring: H.264 video, plus AAC audio if `audio` is given.
+    /// Audio (when present) is stream index 0 and video index 1, as in the probe's accepted OFFER.
+    static func lowLatency(video videoKeys: Keys, audio audioKeys: Keys?, maxBitRate: Int, audioBitRate: Int,
+                           targetDelayMs: Int) -> MirroringOffer {
+        var streams: [Stream] = []
+        if let audioKeys {
+            var fields = common(index: 0, type: "audio_source", codec: "aac", keys: audioKeys, timeBase: "1/48000")
+            fields["bitRate"] = audioBitRate
+            fields["sampleRate"] = 48_000
+            fields["channels"] = 2
+            fields["targetDelay"] = targetDelayMs
+            streams.append(Stream(name: "AAC", fields: fields))
+        }
+        var fields = video(index: streams.count, codec: "h264", keys: videoKeys)
         fields["maxBitRate"] = maxBitRate
         fields["targetDelay"] = targetDelayMs
         fields["maxFrameRate"] = "60"
-        return MirroringOffer(name: "H.264", streams: [Stream(name: "H.264", fields: fields)])
+        streams.append(Stream(name: "H.264", fields: fields))
+        return MirroringOffer(name: streams.map(\.name).joined(separator: " + "), streams: streams)
     }
 
     func message(seqNum: Int) -> [String: Any] {
