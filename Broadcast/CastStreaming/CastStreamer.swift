@@ -10,7 +10,7 @@ import ReplayKit
 final class CastStreamer {
     /// Ceiling (and what the OFFER announces). The 3rd gen Chromecast decodes far more; the limit
     /// is the Wi-Fi, so sessions start below it and the controller finds what the link sustains.
-    static let bitrate = 8_000_000
+    static let bitrate = 20_000_000   // LIMIT TEST: find where the Wi-Fi gives out, then settle below it
     static let startBitrate = 6_000_000
     static let minBitrate = 1_000_000
     static let audioBitrate = 128_000
@@ -52,10 +52,11 @@ final class CastStreamer {
     private var cleanSince = CastStreamer.hostNow()
     private var lastCongestion: CastRtpSender.Congestion?
     private static let lossToBackOff = 0.02        // >2% of video packets resent in a second
-    /// ms of packets waiting on the phone. Above one key frame's worth at the ceiling
-    /// (~300 packets ≈ 230 ms at the pacer's ~14 Mbps), so a single key frame doesn't count.
+    /// ms of packets waiting on the phone. Above one key frame's worth (a few hundred packets,
+    /// ~250 ms at the pacer's ~28 Mbps even near the ceiling), so a single key frame doesn't count.
     private static let backlogToBackOff = 300
-    private static let waitToBackOff = 0.4         // s the TV has been missing a frame (its whole buffer)
+    private static let waitToBackOff = 0.4         // s the TV has been missing a frame (its whole buffer)…
+    private var waitingStreak = 0                  // …for this many checks in a row (alone it can be slow acks)
     private static let cleanToIncrease = 5.0       // s without trouble before stepping up
 
     // Audio timeline: continuous from the first app-audio buffer; gaps are filled with silence
@@ -313,8 +314,12 @@ final class CastStreamer {
         let sent = congestion.packetsSent - previous.packetsSent
         let resent = congestion.packetsResent - previous.packetsResent
         let loss = sent > 0 ? Double(resent) / Double(sent) : 0
+        // "TV waiting" alone was a false alarm once (acks held up, nothing lost): only trust it
+        // if it lasts 2 checks or comes with resends.
+        let waiting = congestion.oldestUnackedAge > Self.waitToBackOff
+        waitingStreak = waiting ? waitingStreak + 1 : 0
         let trouble = loss > Self.lossToBackOff || backlog > Self.backlogToBackOff
-            || congestion.oldestUnackedAge > Self.waitToBackOff
+            || (waiting && (waitingStreak >= 2 || resent > 0))
         let why = String(format: "resent %.1f%%, %ld ms queued, TV waiting %.0f ms",
                          loss * 100, backlog, congestion.oldestUnackedAge * 1000)
 

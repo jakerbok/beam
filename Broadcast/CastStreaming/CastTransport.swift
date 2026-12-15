@@ -26,10 +26,10 @@ final class CastTransport {
     private var handlers: [UInt32: ([UInt8]) -> Void] = [:]   // media SSRC → RTCP feedback handler
     private var everHeardFromTV = false
 
-    // Pacing: up to `burst` packets every 4 ms (~14 Mbps of 1400-byte packets), urgent ones first.
-    // Stalls always lost the *tail* of a burst, so keep bursts short.
+    // Pacing: up to `burst` packets every 2 ms (~28 Mbps of 1400-byte packets), urgent ones first.
+    // Stalls always lost the *tail* of a burst, so bursts stay short; the rate comes from ticking often.
     private static let burst = 5
-    private static let tickMs = 4
+    private static let tickMs = 2
     private var urgentQueue: [Data] = []        // RTCP, audio, resends
     private var urgentHead = 0
     private var normalQueue: [Data] = []        // first transmissions of video frames
@@ -59,7 +59,7 @@ final class CastTransport {
         receive()
 
         let pacer = DispatchSource.makeTimerSource(queue: queue)
-        pacer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
+        pacer.schedule(deadline: .now(), repeating: .milliseconds(Self.tickMs), leeway: .microseconds(500))
         pacer.setEventHandler { [weak self] in self?.pace() }
         pacer.resume()
         self.pacer = pacer
@@ -98,7 +98,7 @@ final class CastTransport {
         let backlog = (urgentQueue.count - urgentHead) + (normalQueue.count - normalHead)
         maxBacklog = max(maxBacklog, backlog)
         ticks += 1
-        if ticks % 1250 == 0 {   // every 5 s
+        if ticks % (5000 / Self.tickMs) == 0 {   // every 5 s
             if maxBacklog / Self.burst * Self.tickMs > 200 {
                 log("Pacer: up to \(maxBacklog) packets queued (≈\(maxBacklog / Self.burst * Self.tickMs) ms)")
             }

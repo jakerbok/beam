@@ -52,6 +52,9 @@ final class CastRtpSender {
     private var loggedWaiting = false
     private var resendBudget = 0                 // bytes we may still resend in this 250 ms window
     private let maxHistory: Int
+    private var historyBytes = 0
+    /// The broadcast extension has ~50 MB in all; at 20 Mbps, 600 frames would be ~25 MB.
+    private static let maxHistoryBytes = 12_000_000
     private let resendBytesPerTick: Int
     private static let resendInterval = 0.04     // don't resend the same packet more often than this
     private static let stuckAfter = 3.0          // seconds without ACK progress → give up
@@ -108,6 +111,7 @@ final class CastRtpSender {
             reportTimer?.cancel()
             reportTimer = nil
             history.removeAll()
+            historyBytes = 0
         }
     }
 
@@ -164,6 +168,7 @@ final class CastRtpSender {
         history[frameId] = SentFrame(packets: packets, isKeyFrame: isKeyFrame, bytes: payload.count, firstSent: now,
                                      lastSent: Array(repeating: now, count: count),
                                      resends: Array(repeating: 0, count: count))
+        historyBytes += payload.count
         trimHistory()
 
         framesSent += 1
@@ -174,9 +179,9 @@ final class CastRtpSender {
 
     /// Bounds memory if the TV stops acknowledging (it then can't recover anyway; see `checkStuck`).
     private func trimHistory() {
-        guard history.count > maxHistory, let latest = nextFrameId.checkedPrevious else { return }
-        let oldestKept = latest &- UInt32(maxHistory - 1)
-        history = history.filter { $0.key >= oldestKept }
+        while history.count > maxHistory || historyBytes > Self.maxHistoryBytes, let oldest = history.keys.min() {
+            if let frame = history.removeValue(forKey: oldest) { historyBytes -= frame.bytes }
+        }
     }
 
     /// AES-128-CTR over the whole frame; the nonce is the IV mask XOR the frame ID (big-endian, bytes 8–11).
@@ -252,6 +257,7 @@ final class CastRtpSender {
             lastAckProgress = CastTransport.hostNow()
             loggedWaiting = false
             history = history.filter { $0.key > frameId }
+            historyBytes = history.values.reduce(0) { $0 + $1.bytes }
         }
     }
 
