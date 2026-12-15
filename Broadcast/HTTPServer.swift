@@ -13,6 +13,8 @@ final class HTTPServer {
     }
 
     var handler: (_ path: String, _ query: [String: String]) -> Response = { _, _ in .notFound }
+    /// Diagnostics: called for slow or failed sends (a sign of a weak Wi-Fi link to the TV).
+    var onIssue: ((String) -> Void)?
     private let queue = DispatchQueue(label: "beam.http")
     private var listener: NWListener?
 
@@ -55,7 +57,16 @@ final class HTTPServer {
 
             var payload = Data(head.utf8)
             if method != "HEAD" { payload.append(response.body) }
-            connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
+            let started = DispatchTime.now()
+            connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+                if let error {
+                    self?.onIssue?("send \(path) failed: \(error)")
+                } else if ms > 500 {
+                    self?.onIssue?(String(format: "slow send %@ (%ld KB in %.0f ms)", path, payload.count / 1024, ms))
+                }
+                connection.cancel()
+            })
         }
     }
 

@@ -69,6 +69,13 @@ struct ContentView: View {
                     .font(.title2)
                     .frame(maxWidth: .infinity)
 
+                    Button {
+                        if let selected { cast.probeMirroring(on: selected) }
+                    } label: {
+                        Label("Probe Cast Streaming (experiment)", systemImage: "testtube.2")
+                    }
+                    .disabled(selected == nil)
+
                     LabeledContent("Status", value: cast.status)
                     if let state = cast.playerState {
                         LabeledContent("Player", value: state)

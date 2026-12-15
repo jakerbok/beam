@@ -29,6 +29,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
         log("Phone IP: \(ip)")
 
         server.handler = { [weak self] path, query in self?.route(path, query) ?? .notFound }
+        server.onIssue = { [weak self] line in self?.log("HTTP: \(line)") }
+        logDeviceState()
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                               object: nil, queue: nil) { [weak self] _ in self?.logDeviceState() }
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange,
+                                               object: nil, queue: nil) { [weak self] _ in self?.logDeviceState() }
         do {
             try server.start(port: port)
         } catch {
@@ -140,6 +146,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     // MARK: - Helpers
+
+    /// A hot phone or Low Power Mode throttles the encoder, which shows up as buffering on the TV.
+    private func logDeviceState() {
+        let info = ProcessInfo.processInfo
+        let thermal: String
+        switch info.thermalState {
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "SERIOUS"
+        case .critical: thermal = "CRITICAL"
+        @unknown default: thermal = "unknown"
+        }
+        log("Device: thermal \(thermal), Low Power Mode \(info.isLowPowerModeEnabled ? "ON" : "off")")
+    }
 
     private func currentTarget() -> String {
         DispatchQueue.main.sync { targetID ?? "" }

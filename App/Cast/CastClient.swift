@@ -6,6 +6,7 @@ enum CastNamespace {
     static let heartbeat = "urn:x-cast:com.google.cast.tp.heartbeat"
     static let receiver = "urn:x-cast:com.google.cast.receiver"
     static let media = "urn:x-cast:com.google.cast.media"
+    static let webrtc = "urn:x-cast:com.google.cast.webrtc"   // Cast Streaming (mirroring) control
 }
 
 struct CastMedia {
@@ -17,9 +18,11 @@ struct CastMedia {
 }
 
 /// Minimal Cast v2 sender: TLS socket on port 8009, launches Google's
-/// Default Media Receiver and asks it to play a URL.
+/// Default Media Receiver and asks it to play a URL. Can also probe the built-in
+/// mirroring receiver (Cast Streaming) with OFFER messages.
 final class CastClient: ObservableObject {
     static let defaultMediaReceiver = "CC1AD845"
+    static let mirroringReceiver = "0F5096E8"
 
     @Published private(set) var status = "Not connected"
     @Published private(set) var playerState: String?
@@ -35,6 +38,13 @@ final class CastClient: ObservableObject {
     private var sessionId: String?
     private var mediaSessionId: Int?
     private var pendingMedia: CastMedia?
+    private var appId = CastClient.defaultMediaReceiver
+
+    // Mirroring probe state
+    private var probing = false
+    private var offerIndex = 0
+    private var offerSeqNum = 0
+    private var offerTimeout: DispatchWorkItem?
 
     // Live-stream recovery: if the TV stalls, reload so it jumps back to the live edge
     // instead of falling further and further behind.
@@ -50,8 +60,21 @@ final class CastClient: ObservableObject {
 
     func cast(_ media: CastMedia, to device: CastDevice) {
         disconnect()
+        appId = Self.defaultMediaReceiver
         pendingMedia = media
         status = "Connecting to \(device.name)…"
+        connect(to: device.endpoint)
+    }
+
+    /// Experiment: launch the TV's built-in mirroring receiver and see which
+    /// Cast Streaming OFFERs it accepts. Results go to the log.
+    func probeMirroring(on device: CastDevice) {
+        disconnect()
+        appId = Self.mirroringReceiver
+        probing = true
+        offerIndex = 0
+        status = "Probing \(device.name)…"
+        append("Probe: launching mirroring receiver \(Self.mirroringReceiver)")
         connect(to: device.endpoint)
     }
 
@@ -84,7 +107,7 @@ final class CastClient: ObservableObject {
                 self.send(CastNamespace.connection, to: self.platformId, ["type": "CONNECT"])
                 self.startHeartbeat()
                 self.send(CastNamespace.receiver, to: self.platformId,
-                          ["type": "LAUNCH", "appId": Self.defaultMediaReceiver])
+                          ["type": "LAUNCH", "appId": self.appId])
             case .waiting(let error):
                 self.append("Waiting: \(error)")
             case .failed(let error):
@@ -99,6 +122,9 @@ final class CastClient: ObservableObject {
     }
 
     private func disconnect() {
+        offerTimeout?.cancel()
+        offerTimeout = nil
+        probing = false
         heartbeat?.invalidate()
         heartbeat = nil
         if let connection {
@@ -243,6 +269,8 @@ final class CastClient: ObservableObject {
             handleReceiverStatus(json)
         case (CastNamespace.media, "MEDIA_STATUS"):
             handleMediaStatus(json)
+        case (CastNamespace.webrtc, "ANSWER"):
+            handleAnswer(json, raw: message.payload)
         case (CastNamespace.connection, "CLOSE"):
             append("← CLOSE")
             if message.sourceId == transportId {
@@ -257,13 +285,14 @@ final class CastClient: ObservableObject {
             var line = "← \(type)"
             if let reason = json["reason"] as? String { line += " (\(reason))" }
             if let detailed = json["detailedErrorCode"] { line += " [\(detailed)]" }
+            if message.namespace == CastNamespace.webrtc { line += " " + String(message.payload.prefix(400)) }
             append(line)
         }
     }
 
     private func handleReceiverStatus(_ json: [String: Any]) {
         let apps = (json["status"] as? [String: Any])?["applications"] as? [[String: Any]] ?? []
-        guard let app = apps.first(where: { $0["appId"] as? String == Self.defaultMediaReceiver }),
+        guard let app = apps.first(where: { $0["appId"] as? String == appId }),
               let newTransportId = app["transportId"] as? String,
               newTransportId != transportId else { return }
 
@@ -272,9 +301,63 @@ final class CastClient: ObservableObject {
         sessionId = app["sessionId"] as? String
         status = "Connected"
         send(CastNamespace.connection, to: newTransportId, ["type": "CONNECT"])
+        if probing {
+            let namespaces = (app["namespaces"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+            append("Probe: receiver \"\(app["displayName"] as? String ?? "?")\" namespaces: \(namespaces.joined(separator: ", "))")
+            sendNextOffer()
+        }
         if let media = pendingMedia {
             pendingMedia = nil
             load(media, to: newTransportId)
+        }
+    }
+
+    // MARK: - Mirroring probe
+
+    private func sendNextOffer() {
+        guard probing, let transportId else { return }
+        guard offerIndex < MirroringOffer.variants.count else {
+            append("Probe: ✗ no OFFER was accepted")
+            status = "Probe: nothing accepted"
+            return
+        }
+        let offer = MirroringOffer.variants[offerIndex]
+        offerSeqNum = Int.random(in: 1...1_000_000)
+        append("Probe: offering \(offer.name)")
+        send(CastNamespace.webrtc, to: transportId, offer.message(seqNum: offerSeqNum))
+
+        offerTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.probing else { return }
+            self.append("Probe: ✗ \(offer.name): no ANSWER within 8 s")
+            self.offerIndex += 1
+            self.sendNextOffer()
+        }
+        offerTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+    }
+
+    private func handleAnswer(_ json: [String: Any], raw: String) {
+        guard probing, offerIndex < MirroringOffer.variants.count else { return }
+        offerTimeout?.cancel()
+        let offer = MirroringOffer.variants[offerIndex]
+        append("← ANSWER " + String(raw.prefix(400)))
+
+        if json["result"] as? String == "ok", let answer = json["answer"] as? [String: Any] {
+            let port = answer["udpPort"].map { "\($0)" } ?? "?"
+            let chosen = (answer["sendIndexes"] as? [Int] ?? [])
+                .compactMap { $0 < offer.streams.count ? offer.streams[$0].name : nil }
+            append("Probe: ✓ \(offer.name) accepted, UDP port \(port), streams: \(chosen.joined(separator: " + "))")
+            status = "Probe: \(offer.name) accepted"
+            probing = false
+        } else {
+            let error = json["error"] as? [String: Any]
+            var reason = "no details"
+            if let code = error?["code"] { reason = "code \(code)" }
+            if let description = error?["description"] as? String { reason += ": \(description)" }
+            append("Probe: ✗ \(offer.name) rejected (\(reason))")
+            offerIndex += 1
+            sendNextOffer()
         }
     }
 
