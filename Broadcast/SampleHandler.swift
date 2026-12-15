@@ -37,7 +37,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     /// over our local HTTP server; it's remembered for broadcasts started from Control Center.
     private var targetID = UserDefaults.standard.string(forKey: "targetDeviceID")
     /// Mode chosen in the app, sent and remembered like `targetID`.
-    private var desiredMode = UserDefaults.standard.string(forKey: "mode").flatMap(Mode.init(rawValue:)) ?? .hls
+    private var desiredMode = UserDefaults.standard.string(forKey: "mode").flatMap(Mode.init(rawValue:)) ?? .castStreamingWithSound
+    /// Landscape crop-to-fill (see FrameProcessor.fillsScreen), sent and remembered like `targetID`.
+    private var fillsScreen = UserDefaults.standard.object(forKey: "fillsScreen") as? Bool ?? true
     /// Mode of this broadcast: read on ReplayKit's thread, so behind a lock. Fixed once casting starts.
     private let modeLock = NSLock()
     private var _mode = Mode.hls
@@ -54,6 +56,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         log("Broadcast started")
         startedAt = Date()
         mode = desiredMode
+        FrameProcessor.fillsScreen = fillsScreen
         log("Mode: \(mode.name)")
         guard let ip = NetworkInfo.wifiIPv4() else {
             return stop(with: "Beam: connect your iPhone to Wi-Fi first.")
@@ -146,6 +149,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         castWhenReady()
     }
 
+    /// Called on main when the app's "Fill TV screen" setting changes: applies to the next frame.
+    private func setFill(_ fill: Bool) {
+        guard fill != fillsScreen else { return }
+        fillsScreen = fill
+        UserDefaults.standard.set(fill, forKey: "fillsScreen")
+        FrameProcessor.fillsScreen = fill
+        log("Fill TV screen: \(fill ? "on" : "off")")
+    }
+
     /// Called on main when the app's low-latency setting changes (or on its first push).
     private func setMode(_ newMode: Mode) {
         guard newMode != desiredMode else { return }
@@ -211,8 +223,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case "/target":
             guard let id = query["id"], !id.isEmpty else { return .notFound }
             let newMode = query["mode"].flatMap(Mode.init(rawValue:))
+            let newFill = query["fill"].map { $0 == "1" }
             DispatchQueue.main.async {
                 if let newMode { self.setMode(newMode) }
+                if let newFill { self.setFill(newFill) }
                 self.setTarget(id)
             }
             return .init(body: Data("OK".utf8))
@@ -258,7 +272,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func currentStatus() -> [String: String] {
-        DispatchQueue.main.sync { ["target": targetID ?? "", "mode": desiredMode.rawValue] }
+        DispatchQueue.main.sync { ["target": targetID ?? "", "mode": desiredMode.rawValue, "fill": fillsScreen ? "1" : "0"] }
     }
 
     private func stop(with message: String) {

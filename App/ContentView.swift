@@ -11,8 +11,9 @@ struct ContentView: View {
     @StateObject private var cast = CastClient()
     @StateObject private var link = MirrorLink()
     @AppStorage("selectedDeviceID") private var selectedID = ""
-    @AppStorage("lowLatency") private var lowLatency = false
+    @AppStorage("lowLatency") private var lowLatency = true
     @AppStorage("lowLatencySound") private var lowLatencySound = true
+    @AppStorage("fillScreen") private var fillScreen = true
 
     /// Sent to the broadcast extension: "hls", "cs" (low-latency) or "csa" (low-latency with sound).
     private var mirrorMode: String {
@@ -98,19 +99,20 @@ struct ContentView: View {
                     HStack {
                         BroadcastPicker().frame(width: 60, height: 60)
                         Text(lowLatency
-                             ? "Mirrors your screen\(lowLatencySound ? " and sound" : "") to the selected Chromecast with under a second of delay. Experimental."
+                             ? "Mirrors your screen\(lowLatencySound ? " and sound" : "") to the selected Chromecast with under a second of delay. Turn the phone sideways for full-screen video."
                              : "Mirrors your screen and sound to the selected Chromecast (1080p, about 3–6 s delay). Turn the phone sideways for full-screen video.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    Toggle("Low-latency mode (experimental)", isOn: $lowLatency)
+                    Toggle("Low-latency mode", isOn: $lowLatency)
                     if lowLatency {
                         Toggle("Sound in low-latency mode", isOn: $lowLatencySound)
                     }
+                    Toggle("Fill TV screen", isOn: $fillScreen)
                 } header: {
                     Text("Screen mirroring")
                 } footer: {
-                    Text("Troubleshooting: while mirroring, open http://localhost:8080/log in Safari.")
+                    Text("Fill TV screen: with the phone sideways, crops the screen's sides slightly so it fills the TV without black bars (16:9 videos fit exactly). Low-latency mode off uses the older HLS stream, with 3–6 s delay. Troubleshooting: while mirroring, open http://localhost:8080/log in Safari.")
                 }
 
                 Section("Log") {
@@ -133,6 +135,7 @@ struct ContentView: View {
             discovery.start()
             link.start()
             link.mode = mirrorMode
+            link.fillsScreen = fillScreen
             if !selectedID.isEmpty { link.targetID = selectedID }
         }
         .onChange(of: discovery.devices) { devices in
@@ -146,6 +149,9 @@ struct ContentView: View {
         }
         .onChange(of: lowLatencySound) { _ in
             link.mode = mirrorMode
+        }
+        .onChange(of: fillScreen) { on in
+            link.fillsScreen = on
         }
     }
 }

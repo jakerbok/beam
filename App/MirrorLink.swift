@@ -12,8 +12,13 @@ final class MirrorLink: ObservableObject {
     }
 
     /// "hls", "cs" (low-latency Cast Streaming) or "csa" (low-latency with sound); sent along with the target.
-    var mode = "hls" {
+    var mode = "csa" {
         didSet { if mode != oldValue { pushTarget() } }
+    }
+
+    /// Landscape: crop the phone screen's sides to fill the TV instead of showing black bars.
+    var fillsScreen = true {
+        didSet { if fillsScreen != oldValue { pushTarget() } }
     }
 
     private var timer: Timer?
@@ -35,11 +40,13 @@ final class MirrorLink: ObservableObject {
             let status = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let current = status?["target"] as? String
             let currentMode = status?["mode"] as? String
+            let currentFill = status?["fill"] as? String
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isMirroring = error == nil && current != nil
                 if self.isMirroring, self.targetID != nil,
-                   current != self.targetID || currentMode != self.mode { self.pushTarget() }
+                   current != self.targetID || currentMode != self.mode
+                    || currentFill != (self.fillsScreen ? "1" : "0") { self.pushTarget() }
             }
         }.resume()
     }
@@ -48,7 +55,8 @@ final class MirrorLink: ObservableObject {
         guard let targetID,
               var components = URLComponents(url: base.appendingPathComponent("target"), resolvingAgainstBaseURL: false)
         else { return }
-        components.queryItems = [URLQueryItem(name: "id", value: targetID), URLQueryItem(name: "mode", value: mode)]
+        components.queryItems = [URLQueryItem(name: "id", value: targetID), URLQueryItem(name: "mode", value: mode),
+                                 URLQueryItem(name: "fill", value: fillsScreen ? "1" : "0")]
         guard let url = components.url else { return }
         session.dataTask(with: url) { _, _, _ in }.resume()
     }
