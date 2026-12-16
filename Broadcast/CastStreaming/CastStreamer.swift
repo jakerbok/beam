@@ -58,7 +58,11 @@ final class CastStreamer {
     private static let backlogToBackOff = 300
     private static let waitToBackOff = 0.4         // s the TV has been missing a frame (its whole buffer)…
     private var waitingStreak = 0                  // …for this many checks in a row (alone it can be slow acks)
-    private static let cleanToIncrease = 5.0       // s without trouble before stepping up
+    private static let cleanToIncrease = 5.0       // s without trouble before stepping up…
+    /// …while actually sending at least this share of the target. A still screen sends almost
+    /// nothing, which proves nothing about the link, so it mustn't ramp the bitrate to the ceiling.
+    private static let usedToIncrease = 0.5
+    private var cleanBytes = 0                     // video bytes sent since `cleanSince`
 
     // Audio timeline: continuous from the first app-audio buffer; gaps are filled with silence
     private var nextAudioPTS = CMTime.invalid
@@ -147,6 +151,7 @@ final class CastStreamer {
             currentBitrate = Self.startBitrate
             lastCongestion = nil
             cleanSince = Self.hostNow()
+            cleanBytes = 0
 
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
@@ -302,7 +307,7 @@ final class CastStreamer {
 
     /// Once a second: cut the bitrate to 70% when the link shows trouble (resends, packets piling
     /// up on the phone, or the TV waiting on a frame), at most once a second; after 5 clean
-    /// seconds raise it 15%, up to the ceiling.
+    /// seconds in which the stream used at least half the target, raise it 15%, up to the ceiling.
     private func adaptBitrate() {
         let now = Self.hostNow()
         lastAdapt = now
@@ -314,6 +319,7 @@ final class CastStreamer {
 
         let sent = congestion.packetsSent - previous.packetsSent
         let resent = congestion.packetsResent - previous.packetsResent
+        cleanBytes += congestion.bytesSent - previous.bytesSent
         let loss = sent > 0 ? Double(resent) / Double(sent) : 0
         // "TV waiting" alone was a false alarm once (acks held up, nothing lost): only trust it
         // if it lasts 2 checks or comes with resends.
@@ -326,12 +332,17 @@ final class CastStreamer {
 
         if trouble {
             cleanSince = now
+            cleanBytes = 0
             guard currentBitrate > Self.minBitrate, now - lastDecrease >= 1 else { return }
             lastDecrease = now
             setBitrate(max(Self.minBitrate, currentBitrate * 7 / 10), encoder, why)
-        } else if now - cleanSince >= Self.cleanToIncrease, currentBitrate < Self.bitrate {
+        } else if now - cleanSince >= Self.cleanToIncrease {
+            let used = Double(cleanBytes * 8) / (now - cleanSince) / Double(currentBitrate)
             cleanSince = now
-            setBitrate(min(Self.bitrate, currentBitrate * 115 / 100), encoder, why)
+            cleanBytes = 0
+            guard currentBitrate < Self.bitrate, used >= Self.usedToIncrease else { return }
+            setBitrate(min(Self.bitrate, currentBitrate * 115 / 100), encoder,
+                       why + String(format: ", using %.0f%%", used * 100))
         }
     }
 

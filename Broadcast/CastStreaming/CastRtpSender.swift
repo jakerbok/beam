@@ -78,6 +78,7 @@ final class CastRtpSender {
     // Running totals, for congestion control (see `congestion()`)
     private var totalPackets = 0
     private var totalResent = 0
+    private var totalBytes = 0
 
     private static let maxPacketSize = 1400            // well under a Wi-Fi/Ethernet MTU
     private static let headerSize = 12 + 7             // RTP header + Cast header
@@ -165,6 +166,7 @@ final class CastRtpSender {
         transport.send(packets, urgent: urgent)
         let now = CastTransport.hostNow()
         totalPackets += count
+        totalBytes += payload.count
         history[frameId] = SentFrame(packets: packets, isKeyFrame: isKeyFrame, bytes: payload.count, firstSent: now,
                                      lastSent: Array(repeating: now, count: count),
                                      resends: Array(repeating: 0, count: count))
@@ -335,6 +337,7 @@ final class CastRtpSender {
     struct Congestion {
         let packetsSent: Int          // running total
         let packetsResent: Int        // running total
+        let bytesSent: Int            // running total of new frame data (no resends)
         let oldestUnackedAge: Double  // seconds the TV has been missing the oldest frame it hasn't confirmed
     }
 
@@ -342,7 +345,7 @@ final class CastRtpSender {
     func congestion() -> Congestion {
         queue.sync {
             let oldest = history.values.map(\.firstSent).min()
-            return Congestion(packetsSent: totalPackets, packetsResent: totalResent,
+            return Congestion(packetsSent: totalPackets, packetsResent: totalResent, bytesSent: totalBytes,
                               oldestUnackedAge: oldest.map { CastTransport.hostNow() - $0 } ?? 0)
         }
     }
